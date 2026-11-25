@@ -1,0 +1,12 @@
+# multi-process, reuse, cross-thread free, gap and unknown free
+v2|ALLOC|100|1001|100|0x1000|64|1|4|api;decode
+v2|ALLOC|100|1002|105|0x2000|24|2|3|api;cache
+v2|ALLOC|101|1011|108|0x1000|11|1|1|sidecar;queue
+v2|SNAPSHOT|100|1001|120|before-reuse
+v2|FREE|100|1099|130|0x1000
+v2|ALLOC|100|1003|140|0x1000|16|1|8|worker;batch
+v2|GAP|100|1003|150|2|ring-overrun
+v2|FREE|101|1012|160|0x1000
+v2|FREE|100|1003|180|0xdead
+v2|SNAPSHOT|100|1001|200|after-reuse
+v2|FREE|100|1004|220|0x1000
