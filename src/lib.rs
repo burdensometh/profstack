@@ -3,6 +3,7 @@
 //! lifecycle or aggregation code, which makes their comparisons meaningful.
 
 pub mod aggregate;
+pub mod calibration;
 pub mod diff;
 pub mod ingest;
 pub mod lifecycle;

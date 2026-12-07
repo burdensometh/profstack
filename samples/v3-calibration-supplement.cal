@@ -1,0 +1,7 @@
+# Supplementary calibration batch (ordering version 2 when passed to `merge`
+# after the trace's embedded version-1 CAL records). It refines the wide
+# ambiguous region for both collectors to +/-2 ns; the formerly overlapping
+# pid 201 / 0x2000 pair then gets disjoint intervals and a definite order.
+# Version 1 stays frozen and must still reproduce the UNDECIDABLE verdict.
+v3|CAL|collector-a|a-refine-v2|680|700|180|200|2
+v3|CAL|collector-b|b-refine-v2|190|210|190|210|2

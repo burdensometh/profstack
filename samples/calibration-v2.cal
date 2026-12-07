@@ -1,0 +1,5 @@
+# Supplementary calibration batch version 2: tighter bounds over the wide
+# ambiguous region. Pushing this file as an additional --calibration argument
+# creates a new ordering version without changing version 1.
+v3|CAL|collector-a|a-refine-v2|680|700|180|200|2
+v3|CAL|collector-b|b-refine-v2|190|210|190|210|2

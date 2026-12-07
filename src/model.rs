@@ -8,6 +8,35 @@ pub type ProcessId = u32;
 pub type ThreadId = u32;
 pub type Address = u64;
 
+/// Identity of a collector (clock domain). Events from the same source share one
+/// monotonic clock; different sources must be aligned through calibrations.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SourceId(pub String);
+
+impl SourceId {
+    /// Implicit source used by legacy v1/v2 traces, whose single clock is taken
+    /// as the canonical coordinate with zero calibration error.
+    pub const LOCAL: &'static str = "local";
+
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn local() -> Self {
+        Self(Self::LOCAL.to_owned())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for SourceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EventOrder {
     pub timestamp: Timestamp,
@@ -254,6 +283,7 @@ impl EventKind {
 pub struct TraceEvent {
     pub order: EventOrder,
     pub kind: EventKind,
+    pub source: SourceId,
     pub source_line: usize,
     pub protocol: ProtocolVersion,
 }
@@ -264,7 +294,7 @@ impl TraceEvent {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProtocolVersion { V1, V2 }
+pub enum ProtocolVersion { V1, V2, V3 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId {
@@ -314,6 +344,9 @@ pub enum AnomalyKind {
     LateEvent,
     MissingStack,
     ObservationGap,
+    /// Clock calibration uncertainty leaves the order of state-mutating events
+    /// undecidable: either ordering would reconstruct a different object state.
+    UndecidableOrder,
 }
 
 impl fmt::Display for AnomalyKind {
@@ -325,6 +358,7 @@ impl fmt::Display for AnomalyKind {
             Self::LateEvent => "late_event",
             Self::MissingStack => "missing_stack",
             Self::ObservationGap => "observation_gap",
+            Self::UndecidableOrder => "undecidable_order",
         })
     }
 }
@@ -344,6 +378,7 @@ pub struct TraceMetadata {
     pub input_lines: usize,
     pub accepted_events: usize,
     pub ignored_lines: usize,
+    pub calibration_records: usize,
     pub protocol_counts: BTreeMap<String, usize>,
 }
 

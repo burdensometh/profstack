@@ -1,0 +1,6 @@
+# Calibration batch version 1 for the two standalone collector traces.
+# Each source declares its own independent ranges and error bounds.
+v3|CAL|collector-a|a-tight-v1|580|620|80|120|2
+v3|CAL|collector-a|a-wide-v1|680|700|180|200|12
+v3|CAL|collector-b|b-tight-v1|90|120|90|120|2
+v3|CAL|collector-b|b-wide-v1|190|210|190|210|12

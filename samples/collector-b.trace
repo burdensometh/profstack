@@ -1,0 +1,6 @@
+# Collector-b raw trace (legacy v2 protocol) on its own monotonic clock,
+# approximately aligned with the canonical coordinate in these ranges.
+v2|FREE|200|2002|105|0x1000
+v2|FREE|201|2012|200|0x2000
+v2|ALLOC|203|2032|192|0x4001|8|1|1|alloc;other-key-b
+v2|GAP|201|2011|205|1|clock-alignment-gap

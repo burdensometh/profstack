@@ -1,9 +1,19 @@
 use profstack::aggregate::aggregate_live;
+use profstack::calibration::{
+    parse_calibration_reader, CalibrationBatch, CalibrationBook, OrderingVersionId,
+};
 use profstack::diff::{capture_snapshot, diff_snapshots, diff_stacks};
-use profstack::ingest::{canonical_line, legacy_sample, order_events, parse_address, parse_reader, validate_trace, ReorderConfig};
+use profstack::ingest::{
+    canonical_line_sourced, legacy_sample, order_events, parse_address, parse_reader,
+    validate_trace, ReorderConfig,
+};
 use profstack::lifecycle::{build_timeline, replay, ReplayConfig};
 use profstack::reference::{audit_trace, generate_workload, reference_at, WorkloadConfig};
-use profstack::report::{explain_address, render_diff, render_explanation, render_retention, render_validation};
+use profstack::report::{
+    explain_address, render_anomaly_line, render_diff, render_explanation,
+    render_merge_report, render_retention, render_validation,
+};
+use profstack::model::{Anomaly, SourceId};
 use profstack::{ErrorKind, ProfError, Result};
 use std::env;
 use std::fs::File;
@@ -22,6 +32,7 @@ fn run(args: Vec<String>) -> Result<()> {
     let command = args.first().map(String::as_str).unwrap_or("help");
     match command {
         "replay" => command_replay(&args[1..]),
+        "merge" | "calibrate" | "merge-traces" | "adjudicate" => command_merge(&args[1..]),
         "diff" => command_diff(&args[1..]),
         "explain" => command_explain(&args[1..]),
         "validate" => command_validate(&args[1..]),
@@ -43,17 +54,137 @@ fn command_replay(args: &[String]) -> Result<()> {
     let cutoff = option_u64(args, "--at")?.unwrap_or(u64::MAX);
     let window = option_u64(args, "--window")?.unwrap_or(0);
     let top = option_usize(args, "--top")?.unwrap_or(10);
-    let (ordered, reorder_anomalies) = load(path, window)?;
-    let state = replay(&ordered, ReplayConfig::default());
+    let loaded = load_merged(path, window)?;
+    let mut state = replay(&loaded.events, ReplayConfig::default());
+    for verdict in &loaded.undecidable {
+        state.anomalies.push(verdict.to_anomaly());
+    }
     let retention = aggregate_live(&state.index, cutoff)?;
-    print!("{}", render_retention(&retention, state.anomalies.len() + reorder_anomalies, top));
+    print!("{}", render_retention(&retention, state.anomalies.len() + loaded.reorder_anomalies.len(), top));
     for anomaly in state.anomalies.iter().take(50) {
-        println!("ANOMALY kind={} pid={} tid={} timestamp={} address={} detail={}", anomaly.kind,
-            anomaly.pid, anomaly.tid, anomaly.order.timestamp,
-            anomaly.address.map(|value| format!("0x{value:x}")).unwrap_or_else(|| "-".to_owned()),
-            anomaly.detail.replace(' ', "\\s"));
+        println!("{}", render_anomaly_line(anomaly));
     }
     Ok(())
+}
+
+/// `profstack merge TRACE [TRACE...] [--calibration FILE]... [--version N]
+/// [--at NS] [--top N] [--show-order]`
+///
+/// Merges one or more collector traces under a versioned calibration book and
+/// prints the adjudication report. Each positional trace is one collector when
+/// it is a legacy v1/v2 file (the file stem becomes its source id); v3 traces
+/// carry explicit per-event sources and embedded CAL records.
+fn command_merge(args: &[String]) -> Result<()> {
+    let mut paths: Vec<String> = Vec::new();
+    let mut calibration_files: Vec<String> = Vec::new();
+    let mut at: Option<u64> = None;
+    let mut version: Option<u64> = None;
+    let mut top = 10usize;
+    let mut show_order = false;
+
+    let mut index = 0usize;
+    while index < args.len() {
+        let arg = args.get(index).map(String::as_str).unwrap_or_default();
+        match arg {
+            "--at" => {
+                index += 1;
+                at = Some(parse_u64(next_value(args, index, "--at")?, "--at")?);
+            }
+            "--version" => {
+                index += 1;
+                version = Some(parse_u64(next_value(args, index, "--version")?, "--version")?);
+            }
+            "--top" => {
+                index += 1;
+                top = next_value(args, index, "--top")?
+                    .parse::<usize>()
+                    .map_err(|_| ProfError::new(ErrorKind::Query, "invalid --top"))?;
+            }
+            "--calibration" => {
+                index += 1;
+                calibration_files.push(next_value(args, index, "--calibration")?.to_owned());
+            }
+            "--show-order" => show_order = true,
+            other if other.starts_with("--") => {
+                return Err(ProfError::new(ErrorKind::Query, format!("unknown merge option {other:?}")));
+            }
+            path => paths.push(path.to_owned()),
+        }
+        index += 1;
+    }
+    if paths.is_empty() {
+        return Err(ProfError::new(ErrorKind::Query, "missing trace path"));
+    }
+
+    let mut all_events: Vec<profstack::model::TraceEvent> = Vec::new();
+    let mut book = CalibrationBook::new();
+    let mut global_sequence = 0u64;
+    for path in &paths {
+        let parsed = parse_reader(BufReader::new(File::open(path)?))?;
+        let file_source = Path::new(path)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("collector")
+            .to_owned();
+        for mut event in parsed.events {
+            // Legacy v1/v2 files describe one collector each: tag them with
+            // the file stem unless the wire format already declared a source.
+            if event.source.as_str() == SourceId::LOCAL {
+                event.source = SourceId::new(file_source.clone());
+            }
+            event.order.sequence = global_sequence;
+            global_sequence = global_sequence
+                .checked_add(1)
+                .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "event sequence overflow"))?;
+            all_events.push(event);
+        }
+        if !parsed.calibrations.is_empty() {
+            book.push(CalibrationBatch::labeled(
+                format!("embedded:{path}"),
+                parsed.calibrations,
+            ));
+        }
+    }
+    for calibration_file in &calibration_files {
+        let declarations = parse_calibration_reader(BufReader::new(File::open(calibration_file)?))?;
+        book.push(CalibrationBatch::labeled(
+            format!("file:{calibration_file}"),
+            declarations,
+        ));
+    }
+
+    let version_id = match version {
+        Some(value) => OrderingVersionId(value),
+        None => book.latest_id().ok_or_else(|| {
+            ProfError::new(
+                ErrorKind::Query,
+                "no calibration declared: add v3|CAL records to the trace or pass --calibration FILE",
+            )
+        })?,
+    };
+    let merged = book.merge(&all_events, version_id)?;
+    let state = replay(&merged.events, ReplayConfig::default());
+    print!("{}", render_merge_report(&merged, &state.anomalies, show_order));
+    if let Some(cutoff) = at {
+        let retention = aggregate_live(&state.index, cutoff)?;
+        print!(
+            "{}",
+            render_retention(
+                &retention,
+                state.anomalies.len() + merged.undecidable.len(),
+                top
+            )
+        );
+    }
+    Ok(())
+}
+
+fn next_value<'a>(args: &'a [String], index: usize, option: &str) -> Result<&'a str> {
+    args.get(index)
+        .map(String::as_str)
+        .filter(|value| !value.starts_with("--"))
+        .ok_or_else(|| ProfError::new(ErrorKind::Query, format!("missing value for {option}")))
 }
 
 fn command_diff(args: &[String]) -> Result<()> {
@@ -90,7 +221,9 @@ fn command_validate(args: &[String]) -> Result<()> {
 fn command_canonicalize(args: &[String]) -> Result<()> {
     let path = required(args, 0, "trace path")?;
     let (ordered, _) = load(path, option_u64(args, "--window")?.unwrap_or(0))?;
-    for event in ordered { println!("{}", canonical_line(&event)); }
+    for event in ordered {
+        println!("{}", canonical_line_sourced(&event));
+    }
     Ok(())
 }
 
@@ -196,11 +329,69 @@ fn command_benchmark(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn load(path: &str, window_ns: u64) -> Result<(Vec<profstack::model::TraceEvent>, usize)> {
+struct LoadedTrace {
+    events: Vec<profstack::model::TraceEvent>,
+    reorder_anomalies: Vec<Anomaly>,
+    undecidable: Vec<profstack::calibration::UndecidableOrder>,
+}
+
+/// Loads a trace and produces the deterministic ordering the rest of the CLI
+/// replays. Legacy traces without calibration records keep the exact
+/// `(timestamp, sequence)` stable-sort path. Traces carrying v3 CAL records
+/// are merged through calibration version 1 (the embedded batch); the dedicated
+/// `merge` command supports supplementary `--calibration` versions.
+fn load_merged(path: &str, window_ns: u64) -> Result<LoadedTrace> {
     let parsed = parse_reader(BufReader::new(File::open(path)?))?;
-    let ordered = order_events(parsed.events, ReorderConfig { window_ns });
-    let count = ordered.anomalies.len();
-    Ok((ordered.events, count))
+    if parsed.calibrations.is_empty() {
+        let ordered = order_events(parsed.events, ReorderConfig { window_ns });
+        return Ok(LoadedTrace {
+            events: ordered.events,
+            reorder_anomalies: ordered.anomalies,
+            undecidable: Vec::new(),
+        });
+    }
+    let mut book = CalibrationBook::new();
+    book.push(CalibrationBatch::labeled(format!("embedded:{path}"), parsed.calibrations));
+    let merged = book.merge_latest(&parsed.events)?;
+    let reorder_anomalies = late_event_anomalies(&merged.events, window_ns);
+    Ok(LoadedTrace {
+        events: merged.events,
+        reorder_anomalies,
+        undecidable: merged.undecidable,
+    })
+}
+
+fn load(path: &str, window_ns: u64) -> Result<(Vec<profstack::model::TraceEvent>, usize)> {
+    let loaded = load_merged(path, window_ns)?;
+    Ok((loaded.events, loaded.reorder_anomalies.len()))
+}
+
+/// Same late-event rule as `ingest::order_events`, evaluated on an already
+/// canonically ordered sequence (watermark advances in merged order).
+fn late_event_anomalies(events: &[profstack::model::TraceEvent], window_ns: u64) -> Vec<Anomaly> {
+    let mut anomalies = Vec::new();
+    let mut high_watermark = 0u64;
+    for event in events {
+        if event.timestamp().saturating_add(window_ns) < high_watermark {
+            anomalies.push(Anomaly {
+                kind: profstack::model::AnomalyKind::LateEvent,
+                order: event.order,
+                pid: event.pid(),
+                tid: event.kind.tid(),
+                address: match &event.kind {
+                    profstack::model::EventKind::Allocate(value) => Some(value.address),
+                    profstack::model::EventKind::Free(value) => Some(value.address),
+                    _ => None,
+                },
+                detail: format!(
+                    "event timestamp {} is behind watermark {} with window {}",
+                    event.timestamp(), high_watermark, window_ns
+                ),
+            });
+        }
+        high_watermark = high_watermark.max(event.timestamp());
+    }
+    anomalies
 }
 
 fn write_new(path: &str, contents: &[u8]) -> Result<()> {
@@ -234,5 +425,5 @@ fn parse_u64(value: &str, label: &str) -> Result<u64> { value.parse().map_err(|_
 fn parse_u32(value: &str, label: &str) -> Result<u32> { value.parse().map_err(|_| ProfError::new(ErrorKind::Query, format!("invalid {label}"))) }
 
 fn print_help() {
-    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]");
+    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  merge TRACE [TRACE...] [--calibration FILE]... [--version N] [--at NS] [--top N] [--show-order]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]\n\nCalibration (multi-collector clocks): traces may contain\n  v3|CAL|source|revision|local_lo|local_hi|canonical_lo|canonical_hi|error_ns\nrecords; `merge` aligns sources by these independent ranges, marks state-changing\norder overlaps as UNDECIDABLE, and keeps append-only ordering versions selectable\nwith --version. Supplementary calibration files each create a new version.");
 }

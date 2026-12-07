@@ -1,0 +1,10 @@
+# Collector-a raw trace (legacy v2 protocol). Its monotonic clock is offset
+# about +500 ns from the canonical merge clock; calibration ranges live in
+# calibration-v1.cal. The file stem is used as the source id when merging
+# multiple trace files with `profstack merge collector-a.trace collector-b.trace`.
+v2|ALLOC|200|2001|600|0x1000|64|1|1|alloc;determined
+v2|ALLOC|201|2011|690|0x2000|32|1|1|alloc;ambiguous
+v2|ALLOC|202|2021|685|0x3000|16|1|1|alloc;same-source
+v2|FREE|202|2022|695|0x3000
+v2|ALLOC|203|2031|688|0x4000|8|1|1|alloc;other-key-a
+v2|SNAPSHOT|200|2001|610|after-determined

@@ -1,0 +1,32 @@
+# ProfStack v3 multi-collector merge fixture.
+# Two collectors with independent monotonic clocks. Collector-a's clock runs
+# 500 ns ahead of the canonical coordinate in its tight region; calibration
+# records below declare independent ranges and error bounds per source.
+#
+# Scenarios:
+#  pid 200 / 0x1000 : A-ALLOC local 600 -> canonical 100 +/-2;
+#                     B-FREE  local 105 -> canonical 105 +/-2.
+#                     Intervals disjoint (102 < 103): order determined even
+#                     though raw local timestamps would sort the FREE first.
+#  pid 201 / 0x2000 : A-ALLOC local 690 -> canonical 190 +/-12;
+#                     B-FREE  local 200 -> canonical 200 +/-12.
+#                     Intervals overlap and either order changes object state
+#                     -> UNDECIDABLE under calibration version 1.
+#  pid 202 / 0x3000 : both events from collector-a; its monotonic clock fixes
+#                     ALLOC before FREE even though the wide intervals overlap.
+#  pid 203 / 0x4000 and 0x4001 : overlapping cross-source ALLOCs of distinct
+#                     addresses; overlap cannot change object state.
+v3|CAL|collector-a|a-tight-v1|580|620|80|120|2
+v3|CAL|collector-a|a-wide-v1|680|700|180|200|12
+v3|CAL|collector-b|b-tight-v1|90|120|90|120|2
+v3|CAL|collector-b|b-wide-v1|190|210|190|210|12
+v3|ALLOC|collector-a|200|2001|600|0x1000|64|1|1|alloc;determined
+v3|FREE|collector-b|200|2002|105|0x1000
+v3|ALLOC|collector-a|201|2011|690|0x2000|32|1|1|alloc;ambiguous
+v3|FREE|collector-b|201|2012|200|0x2000
+v3|ALLOC|collector-a|202|2021|685|0x3000|16|1|1|alloc;same-source
+v3|FREE|collector-a|202|2022|695|0x3000
+v3|ALLOC|collector-a|203|2031|688|0x4000|8|1|1|alloc;other-key-a
+v3|ALLOC|collector-b|203|2032|192|0x4001|8|1|1|alloc;other-key-b
+v3|SNAPSHOT|collector-a|200|2001|610|after-determined
+v3|GAP|collector-b|201|2011|205|1|clock-alignment-gap
