@@ -17,28 +17,74 @@ pub fn parse_str(input: &str) -> Result<ParsedTrace> {
 }
 
 pub fn parse_reader<R: BufRead>(reader: R) -> Result<ParsedTrace> {
+    let mut parser = StreamParser::new(reader);
     let mut events = Vec::new();
-    let mut metadata = TraceMetadata::default();
-    let mut sequence = 0u64;
-
-    for (offset, raw) in reader.lines().enumerate() {
-        let line_number = offset + 1;
-        metadata.input_lines += 1;
-        let raw = raw.map_err(ProfError::from)?;
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            metadata.ignored_lines += 1;
-            continue;
-        }
-        let event = parse_line(line, line_number, sequence)?;
-        sequence = sequence.checked_add(1)
-            .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "event sequence overflow"))?;
-        let key = match event.protocol { ProtocolVersion::V1 => "v1", ProtocolVersion::V2 => "v2" };
-        *metadata.protocol_counts.entry(key.to_owned()).or_default() += 1;
-        metadata.accepted_events += 1;
+    while let Some(event) = parser.next_event()? {
         events.push(event);
     }
+    let metadata = parser.metadata().clone();
     Ok(ParsedTrace { events, metadata })
+}
+
+/// Incremental line parser. It yields exactly the same events, sequence numbers and
+/// metadata accounting as `parse_reader`, but never holds more than one line at a time.
+/// This is what the bounded reorder path consumes so ingest itself is streaming.
+pub struct StreamParser<R: BufRead> {
+    lines: std::io::Lines<R>,
+    line_number: usize,
+    sequence: u64,
+    metadata: TraceMetadata,
+    finished: bool,
+}
+
+impl<R: BufRead> StreamParser<R> {
+    pub fn new(reader: R) -> Self {
+        Self {
+            lines: reader.lines(),
+            line_number: 0,
+            sequence: 0,
+            metadata: TraceMetadata::default(),
+            finished: false,
+        }
+    }
+
+    pub fn next_event(&mut self) -> Result<Option<TraceEvent>> {
+        if self.finished {
+            return Ok(None);
+        }
+        loop {
+            let raw = match self.lines.next() {
+                Some(Ok(raw)) => raw,
+                Some(Err(error)) => return Err(ProfError::from(error)),
+                None => {
+                    self.finished = true;
+                    return Ok(None);
+                }
+            };
+            self.line_number += 1;
+            self.metadata.input_lines += 1;
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with('#') {
+                self.metadata.ignored_lines += 1;
+                continue;
+            }
+            let event = parse_line(line, self.line_number, self.sequence)?;
+            self.sequence = self.sequence.checked_add(1)
+                .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "event sequence overflow"))?;
+            let key = match event.protocol { ProtocolVersion::V1 => "v1", ProtocolVersion::V2 => "v2" };
+            *self.metadata.protocol_counts.entry(key.to_owned()).or_default() += 1;
+            self.metadata.accepted_events += 1;
+            return Ok(Some(event));
+        }
+    }
+
+    pub fn metadata(&self) -> &TraceMetadata {
+        &self.metadata
+    }
+
+    pub fn line_number(&self) -> usize {
+        self.line_number
+    }
 }
 
 fn parse_line(line: &str, line_number: usize, sequence: u64) -> Result<TraceEvent> {

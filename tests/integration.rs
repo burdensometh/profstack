@@ -1,6 +1,6 @@
 use profstack::aggregate::aggregate_live;
 use profstack::diff::{capture_snapshot, diff_snapshots};
-use profstack::ingest::{canonical_line, order_events, parse_str, ReorderConfig};
+use profstack::ingest::{canonical_line, order_events, order_str_bounded, parse_str, BoundedOrderConfig, ReorderConfig};
 use profstack::lifecycle::{replay, ReplayConfig};
 use profstack::model::AnomalyKind;
 use profstack::reference::reference_at;
@@ -12,6 +12,22 @@ fn state() -> (Vec<profstack::model::TraceEvent>, profstack::lifecycle::ReplayRe
     let ordered = order_events(parsed.events, ReorderConfig { window_ns: 0 });
     let replayed = replay(&ordered.events, ReplayConfig::default());
     (ordered.events, replayed)
+}
+
+#[test]
+fn bounded_sort_matches_in_memory_summary_across_budgets() {
+    for budget in [64usize, 200, 4_000] {
+        let sorted = order_str_bounded(TRACE, BoundedOrderConfig::new(0).with_budget(budget)).unwrap();
+        let events = sorted.into_events().unwrap();
+        let replayed = replay(&events, ReplayConfig::default());
+        for cutoff in [99, 120, 200, 220, u64::MAX] {
+            let production = aggregate_live(&replayed.index, cutoff).unwrap();
+            let reference = reference_at(&events, cutoff).unwrap();
+            assert_eq!(production.summary.sampled_bytes, reference.sampled_bytes, "budget {budget} cutoff {cutoff}");
+            assert_eq!(production.summary.estimated_bytes, reference.estimated_bytes, "budget {budget} cutoff {cutoff}");
+            assert_eq!(production.summary.live_objects, reference.objects.len(), "budget {budget} cutoff {cutoff}");
+        }
+    }
 }
 
 #[test]

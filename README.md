@@ -41,6 +41,21 @@ The v1 `sample_rate=N` means probability `1/N`; v2 stores probability directly. 
 
 Events are stable-sorted by `(timestamp, original sequence)`. `--window` changes late-event classification, not this deterministic final order. An object is visible at cutoff `T` when it was allocated at or before `T` and was not released at or before `T`.
 
+## Bounded (out-of-core) ordering
+
+When a trace is larger than memory, pass a non-zero `--budget BYTES` to `replay`, `diff`, `stack-diff`, `timeline`, `canonicalize`, `reference`, `audit` or `benchmark` to switch ingest to a bounded external merge sort:
+
+```bash
+cargo run -- release -- replay large.trace --at 5000 --budget 67108864 --sort-dir /tmp
+```
+
+* Events are buffered up to the byte budget, sorted, and spilled as crash-safe run segments. Runs are merged with a bounded-fan-in k-way merge (multiple merge passes when needed). The final order is identical to the in-memory path.
+* A segment is written to `<name>.part`, completed with a count and checksum trailer, synced, and only then renamed to `<name>.dat`. A `.part` file is never treated as a run; a merge interrupted midway removes the whole private session directory, so no partial result is ever published.
+* `--sort-dir` chooses the scratch directory (`$TMPDIR` by default). The private session directory is removed when the sort finishes (or is dropped on error).
+* Events that fall behind the reorder window are **kept**, still sorted into place, and reported as `late_event` anomalies — they are never silently dropped. `late_count` and the anomaly stream are available on the returned trace.
+* The environment variable `PROFSTACK_SORT_FAIL` (e.g. `spill=5,merge=10`) injects a failure while writing a segment or merged output; used to verify that interrupted writes never publish partial results.
+
+
 ## Reproducible workload
 
 ```bash

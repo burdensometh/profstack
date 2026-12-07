@@ -1,6 +1,6 @@
 use profstack::aggregate::aggregate_live;
 use profstack::diff::{capture_snapshot, diff_snapshots, diff_stacks};
-use profstack::ingest::{canonical_line, legacy_sample, order_events, parse_address, parse_reader, validate_trace, ReorderConfig};
+use profstack::ingest::{canonical_line, legacy_sample, order_events, order_reader_bounded, parse_address, parse_reader, validate_trace, BoundedOrderConfig, ReorderConfig, SortFaults};
 use profstack::lifecycle::{build_timeline, replay, ReplayConfig};
 use profstack::reference::{audit_trace, generate_workload, reference_at, WorkloadConfig};
 use profstack::report::{explain_address, render_diff, render_explanation, render_retention, render_validation};
@@ -43,7 +43,7 @@ fn command_replay(args: &[String]) -> Result<()> {
     let cutoff = option_u64(args, "--at")?.unwrap_or(u64::MAX);
     let window = option_u64(args, "--window")?.unwrap_or(0);
     let top = option_usize(args, "--top")?.unwrap_or(10);
-    let (ordered, reorder_anomalies) = load(path, window)?;
+    let (ordered, reorder_anomalies) = load(args, path, window)?;
     let state = replay(&ordered, ReplayConfig::default());
     let retention = aggregate_live(&state.index, cutoff)?;
     print!("{}", render_retention(&retention, state.anomalies.len() + reorder_anomalies, top));
@@ -61,7 +61,7 @@ fn command_diff(args: &[String]) -> Result<()> {
     let from = parse_u64(required(args, 1, "from timestamp")?, "from timestamp")?;
     let to = parse_u64(required(args, 2, "to timestamp")?, "to timestamp")?;
     let window = option_u64(args, "--window")?.unwrap_or(0);
-    let (ordered, _) = load(path, window)?;
+    let (ordered, _) = load(args, path, window)?;
     let state = replay(&ordered, ReplayConfig::default());
     let before = capture_snapshot(&state.index, from)?;
     let after = capture_snapshot(&state.index, to)?;
@@ -73,7 +73,7 @@ fn command_explain(args: &[String]) -> Result<()> {
     let path = required(args, 0, "trace path")?;
     let pid = parse_u32(required(args, 1, "pid")?, "pid")?;
     let address = parse_address(required(args, 2, "address")?)?;
-    let (ordered, _) = load(path, 0)?;
+    let (ordered, _) = load(args, path, 0)?;
     let state = replay(&ordered, ReplayConfig::default());
     print!("{}", render_explanation(&explain_address(&state.index, pid, address)));
     Ok(())
@@ -89,7 +89,7 @@ fn command_validate(args: &[String]) -> Result<()> {
 
 fn command_canonicalize(args: &[String]) -> Result<()> {
     let path = required(args, 0, "trace path")?;
-    let (ordered, _) = load(path, option_u64(args, "--window")?.unwrap_or(0))?;
+    let (ordered, _) = load(args, path, option_u64(args, "--window")?.unwrap_or(0))?;
     for event in ordered { println!("{}", canonical_line(&event)); }
     Ok(())
 }
@@ -97,7 +97,7 @@ fn command_canonicalize(args: &[String]) -> Result<()> {
 fn command_reference(args: &[String]) -> Result<()> {
     let path = required(args, 0, "trace path")?;
     let cutoff = option_u64(args, "--at")?.unwrap_or(u64::MAX);
-    let (ordered, _) = load(path, option_u64(args, "--window")?.unwrap_or(0))?;
+    let (ordered, _) = load(args, path, option_u64(args, "--window")?.unwrap_or(0))?;
     let value = reference_at(&ordered, cutoff)?;
     println!("REFERENCE cutoff={} live_objects={} sampled_bytes={} estimated_bytes={} unknown_frees={} overwritten={}",
         cutoff, value.objects.len(), value.sampled_bytes, value.estimated_bytes, value.unknown_frees, value.overwritten);
@@ -109,7 +109,7 @@ fn command_reference(args: &[String]) -> Result<()> {
 
 fn command_audit(args: &[String]) -> Result<()> {
     let path = required(args, 0, "trace path")?;
-    let (ordered, _) = load(path, option_u64(args, "--window")?.unwrap_or(0))?;
+    let (ordered, _) = load(args, path, option_u64(args, "--window")?.unwrap_or(0))?;
     let every_event = args.iter().any(|value| value == "--every-event");
     let report = audit_trace(&ordered, every_event)?;
     println!("AUDIT checked_cutoffs={} checked_objects={} mismatches={} production_final_estimated={} reference_final_estimated={} status={}",
@@ -124,7 +124,7 @@ fn command_audit(args: &[String]) -> Result<()> {
 
 fn command_timeline(args: &[String]) -> Result<()> {
     let path = required(args, 0, "trace path")?;
-    let (ordered, _) = load(path, option_u64(args, "--window")?.unwrap_or(0))?;
+    let (ordered, _) = load(args, path, option_u64(args, "--window")?.unwrap_or(0))?;
     let state = replay(&ordered, ReplayConfig::default());
     let timeline = build_timeline(&state.index)?;
     println!("TIMELINE points={} peak_sampled_bytes={} peak_sampled_at={} peak_estimated_bytes={} peak_estimated_at={}",
@@ -143,7 +143,7 @@ fn command_stack_diff(args: &[String]) -> Result<()> {
     let path = required(args, 0, "trace path")?;
     let from = parse_u64(required(args, 1, "from timestamp")?, "from timestamp")?;
     let to = parse_u64(required(args, 2, "to timestamp")?, "to timestamp")?;
-    let (ordered, _) = load(path, option_u64(args, "--window")?.unwrap_or(0))?;
+    let (ordered, _) = load(args, path, option_u64(args, "--window")?.unwrap_or(0))?;
     let state = replay(&ordered, ReplayConfig::default());
     let diff = diff_stacks(&capture_snapshot(&state.index, from)?, &capture_snapshot(&state.index, to)?)?;
     println!("STACK_DIFF from={} to={} growing={} shrinking={} unchanged={}", diff.from, diff.to, diff.growing_stacks, diff.shrinking_stacks, diff.unchanged_stacks);
@@ -176,7 +176,7 @@ fn command_generate(args: &[String]) -> Result<()> {
 fn command_benchmark(args: &[String]) -> Result<()> {
     let path = required(args, 0, "trace path")?;
     let iterations = option_usize(args, "--iterations")?.unwrap_or(10).max(1);
-    let (ordered, _) = load(path, option_u64(args, "--window")?.unwrap_or(0))?;
+    let (ordered, _) = load(args, path, option_u64(args, "--window")?.unwrap_or(0))?;
     let reference = reference_at(&ordered, u64::MAX)?;
     let started = Instant::now();
     let mut observed = None;
@@ -196,11 +196,27 @@ fn command_benchmark(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn load(path: &str, window_ns: u64) -> Result<(Vec<profstack::model::TraceEvent>, usize)> {
-    let parsed = parse_reader(BufReader::new(File::open(path)?))?;
-    let ordered = order_events(parsed.events, ReorderConfig { window_ns });
-    let count = ordered.anomalies.len();
-    Ok((ordered.events, count))
+fn load(args: &[String], path: &str, window_ns: u64) -> Result<(Vec<profstack::model::TraceEvent>, usize)> {
+    let budget = option_usize(args, "--budget")?.unwrap_or(0);
+    let temp_dir = option_value(args, "--sort-dir")?.map(std::path::PathBuf::from);
+    if budget == 0 && temp_dir.is_none() {
+        let parsed = parse_reader(BufReader::new(File::open(path)?))?;
+        let ordered = order_events(parsed.events, ReorderConfig { window_ns });
+        let count = ordered.anomalies.len();
+        return Ok((ordered.events, count));
+    }
+    let config = BoundedOrderConfig::new(window_ns)
+        .with_budget(budget)
+        .with_faults(SortFaults::from_env());
+    let config = match temp_dir {
+        Some(dir) => config.with_temp_dir(dir),
+        None => config,
+    };
+    let file = File::open(path)?;
+    let sorted = order_reader_bounded(BufReader::new(file), config)?;
+    let late_count = sorted.late_count;
+    let events = sorted.into_events()?;
+    Ok((events, late_count))
 }
 
 fn write_new(path: &str, contents: &[u8]) -> Result<()> {
@@ -234,5 +250,5 @@ fn parse_u64(value: &str, label: &str) -> Result<u64> { value.parse().map_err(|_
 fn parse_u32(value: &str, label: &str) -> Result<u32> { value.parse().map_err(|_| ProfError::new(ErrorKind::Query, format!("invalid {label}"))) }
 
 fn print_help() {
-    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]");
+    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N] [--budget BYTES] [--sort-dir DIR]\n  diff TRACE FROM_NS TO_NS [--window NS] [--budget BYTES] [--sort-dir DIR]\n  stack-diff TRACE FROM_NS TO_NS [--window NS] [--budget BYTES] [--sort-dir DIR]\n  timeline TRACE [--window NS] [--budget BYTES] [--sort-dir DIR]\n  explain TRACE PID ADDRESS\n  validate TRACE\n  canonicalize TRACE [--window NS] [--budget BYTES] [--sort-dir DIR]\n  reference TRACE [--at NS] [--budget BYTES] [--sort-dir DIR]\n  audit TRACE [--every-event] [--budget BYTES] [--sort-dir DIR]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS] [--budget BYTES] [--sort-dir DIR]\n\nA non-zero --budget switches replay/diff/timeline/canonicalize/reference/audit/benchmark\nfrom the in-memory sort to a bounded external merge sort that spills crash-safe\nsegments to --sort-dir (system temp by default). The final order stays\n(timestamp, original sequence); events beyond --window are kept and reported late.");
 }
