@@ -49,12 +49,12 @@ pub fn age_distribution(index: &LifecycleIndex, cutoff: u64, boundaries: &[u64])
         let band = bands.iter_mut().rev().find(|band| band.contains(age))
             .ok_or_else(|| ProfError::new(ErrorKind::Query, "age did not fit a configured band"))?;
         band.live_objects += 1;
-        band.sampled_bytes = band.sampled_bytes.checked_add(lifetime.size as u128)
+        band.sampled_bytes = band.sampled_bytes.checked_add(lifetime.remaining_size_at(cutoff) as u128)
             .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "age sampled byte overflow"))?;
-        let estimated = lifetime.weighted_bytes()?;
+        let estimated = lifetime.weighted_bytes_at(cutoff)?;
         band.estimated_bytes = band.estimated_bytes.checked_add(estimated)?;
         total_objects += 1;
-        total_sampled_bytes = total_sampled_bytes.checked_add(lifetime.size as u128)
+        total_sampled_bytes = total_sampled_bytes.checked_add(lifetime.remaining_size_at(cutoff) as u128)
             .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "age total byte overflow"))?;
         total_estimated_bytes = total_estimated_bytes.checked_add(estimated)?;
     }

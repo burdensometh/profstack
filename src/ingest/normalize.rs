@@ -20,7 +20,10 @@ pub fn canonical_line(event: &TraceEvent) -> String {
             alloc.pid, alloc.tid, ts, alloc.address, alloc.size,
             alloc.probability.numerator(), alloc.probability.denominator(), alloc.stack.folded()
         ),
-        EventKind::Free(free) => format!("v2|FREE|{}|{}|{}|0x{:x}", free.pid, free.tid, ts, free.address),
+        EventKind::Free(free) => match free.size {
+            Some(size) => format!("v2|FREE|{}|{}|{}|0x{:x}|{}", free.pid, free.tid, ts, free.address, size),
+            None => format!("v2|FREE|{}|{}|{}|0x{:x}", free.pid, free.tid, ts, free.address),
+        },
         EventKind::Snapshot { pid, tid, label } => format!("v2|SNAPSHOT|{pid}|{tid}|{ts}|{label}"),
         EventKind::Gap { pid, tid, lost, reason } => format!("v2|GAP|{pid}|{tid}|{ts}|{lost}|{reason}"),
     }

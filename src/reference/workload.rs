@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WorkloadConfig {
     pub processes: u32,
@@ -19,6 +21,9 @@ pub fn generate_workload(config: WorkloadConfig) -> String {
     let mut timestamp = 1u64;
     for pid_offset in 0..config.processes {
         let pid = 10_000 + pid_offset;
+        // Remaining releasable bytes per slot, so sized frees can be matched exactly
+        // or deliberately exercise partial-release and conflict paths.
+        let mut open_remaining: BTreeMap<u64, u64> = BTreeMap::new();
         for index in 0..config.objects_per_process {
             let slot = if config.reuse_every > 0 { index % config.reuse_every } else { index };
             let address = 0x1000u64 + slot as u64 * 0x20;
@@ -26,9 +31,19 @@ pub fn generate_workload(config: WorkloadConfig) -> String {
             let tid = pid * 10 + (index % 4);
             output.push_str(&format!("v2|ALLOC|{pid}|{tid}|{timestamp}|0x{address:x}|{size}|1|{}|svc{};path{}\n",
                 config.sampling_denominator.max(1), index % 13, index % 29));
+            open_remaining.insert(address, size);
             timestamp += 2;
             if config.reuse_every == 0 || index % 3 != 0 {
-                output.push_str(&format!("v2|FREE|{pid}|{}|{}|0x{address:x}\n", pid * 10 + ((index + 1) % 4), timestamp));
+                let free_tid = pid * 10 + ((index + 1) % 4);
+                let claimed = match open_remaining.get(&address).copied() {
+                    None => size,
+                    Some(remaining) => match index % 7 {
+                        0 | 1 => remaining / 2,                       // partial release
+                        2 => remaining.saturating_add(1 + (index % 5) as u64), // overshoot conflict
+                        _ => remaining,                               // exact release
+                    },
+                };
+                output.push_str(&format!("v2|FREE|{pid}|{free_tid}|{timestamp}|0x{address:x}|{claimed}\n"));
                 timestamp += 1;
             }
             if index % 97 == 0 {

@@ -70,8 +70,9 @@ pub struct CallTree {
 pub fn build_call_tree(index: &LifecycleIndex, cutoff: u64) -> Result<CallTree> {
     let mut root = CallTreeNode::root();
     for lifetime in index.iter().filter(|value| value.is_live_at(cutoff)) {
-        let estimated = lifetime.weighted_bytes()?;
-        root.add_inclusive(lifetime.size, estimated)?;
+        let estimated = lifetime.weighted_bytes_at(cutoff)?;
+        let remaining = lifetime.remaining_size_at(cutoff);
+        root.add_inclusive(remaining, estimated)?;
         let frames: Vec<&str> = if lifetime.stack.is_unknown() {
             vec!["<unknown>"]
         } else {
@@ -80,9 +81,9 @@ pub fn build_call_tree(index: &LifecycleIndex, cutoff: u64) -> Result<CallTree> 
         let mut node = &mut root;
         for frame in frames {
             node = node.children.entry(frame.to_owned()).or_insert_with(|| CallTreeNode::new(frame.to_owned()));
-            node.add_inclusive(lifetime.size, estimated)?;
+            node.add_inclusive(remaining, estimated)?;
         }
-        node.add_self(lifetime.size, estimated)?;
+        node.add_self(remaining, estimated)?;
     }
     Ok(CallTree { cutoff, root })
 }

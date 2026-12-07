@@ -1,5 +1,5 @@
 use super::HeapSnapshot;
-use crate::model::{Address, Fraction, ObjectId, ProcessId, SignedFraction, StackTrace};
+use crate::model::{Address, ObjectId, ProcessId, SignedFraction, StackTrace};
 use crate::{ErrorKind, ProfError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -20,6 +20,10 @@ pub struct DiffEntry {
     pub after: Option<ObjectId>,
     pub pid: ProcessId,
     pub address: Address,
+    /// Live (remaining) bytes at each cutoff, so partial releases show up on
+    /// retained objects instead of being hidden behind a zero delta.
+    pub before_size: Option<u64>,
+    pub after_size: Option<u64>,
     pub sampled_delta: i128,
     pub estimated_delta: SignedFraction,
     pub before_stack: Option<StackTrace>,
@@ -56,10 +60,13 @@ pub fn diff_snapshots(before: &HeapSnapshot, after: &HeapSnapshot) -> Result<Sna
         match (before_by_address.get(&key), after_by_address.get(&key)) {
             (Some(left_id), Some(right_id)) if left_id == right_id => {
                 let object = &before.objects[left_id];
+                let after_object = &after.objects[right_id];
                 retained += 1;
                 entries.push(DiffEntry {
                     kind: DiffKind::Retained, before: Some(*left_id), after: Some(*right_id), pid, address,
-                    sampled_delta: 0, estimated_delta: SignedFraction::new(false, 0, 1),
+                    before_size: Some(object.size), after_size: Some(after_object.size),
+                    sampled_delta: signed_delta(object.size as u128, after_object.size as u128)?,
+                    estimated_delta: after_object.estimated_bytes.checked_sub(object.estimated_bytes)?,
                     before_stack: Some(object.stack.clone()), after_stack: Some(object.stack.clone()),
                 });
             }
@@ -69,6 +76,7 @@ pub fn diff_snapshots(before: &HeapSnapshot, after: &HeapSnapshot) -> Result<Sna
                 reused += 1;
                 entries.push(DiffEntry {
                     kind: DiffKind::Reused, before: Some(*left_id), after: Some(*right_id), pid, address,
+                    before_size: Some(left.size), after_size: Some(right.size),
                     sampled_delta: signed_delta(left.size as u128, right.size as u128)?,
                     estimated_delta: right.estimated_bytes.checked_sub(left.estimated_bytes)?,
                     before_stack: Some(left.stack.clone()), after_stack: Some(right.stack.clone()),
@@ -79,6 +87,7 @@ pub fn diff_snapshots(before: &HeapSnapshot, after: &HeapSnapshot) -> Result<Sna
                 allocated += 1;
                 entries.push(DiffEntry {
                     kind: DiffKind::Allocated, before: None, after: Some(*right_id), pid, address,
+                    before_size: None, after_size: Some(right.size),
                     sampled_delta: to_i128(right.size as u128)?,
                     estimated_delta: SignedFraction::new(false, right.estimated_bytes.numerator(), right.estimated_bytes.denominator()),
                     before_stack: None, after_stack: Some(right.stack.clone()),
@@ -89,6 +98,7 @@ pub fn diff_snapshots(before: &HeapSnapshot, after: &HeapSnapshot) -> Result<Sna
                 freed += 1;
                 entries.push(DiffEntry {
                     kind: DiffKind::Freed, before: Some(*left_id), after: None, pid, address,
+                    before_size: Some(left.size), after_size: None,
                     sampled_delta: -to_i128(left.size as u128)?,
                     estimated_delta: SignedFraction::new(true, left.estimated_bytes.numerator(), left.estimated_bytes.denominator()),
                     before_stack: Some(left.stack.clone()), after_stack: None,

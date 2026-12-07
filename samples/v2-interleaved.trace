@@ -1,12 +1,23 @@
 # multi-process, reuse, cross-thread free, gap and unknown free
+# v2 free events may carry an optional release size (seventh field);
+# sizeless frees keep the legacy whole-object behavior.
 v2|ALLOC|100|1001|100|0x1000|64|1|4|api;decode
 v2|ALLOC|100|1002|105|0x2000|24|2|3|api;cache
 v2|ALLOC|101|1011|108|0x1000|11|1|1|sidecar;queue
 v2|SNAPSHOT|100|1001|120|before-reuse
-v2|FREE|100|1099|130|0x1000
+# exact sized free, still cross-thread: must close the generation normally
+v2|FREE|100|1099|130|0x1000|64
 v2|ALLOC|100|1003|140|0x1000|16|1|8|worker;batch
 v2|GAP|100|1003|150|2|ring-overrun
 v2|FREE|101|1012|160|0x1000
+# legacy sizeless free remains supported verbatim
 v2|FREE|100|1003|180|0xdead
 v2|SNAPSHOT|100|1001|200|after-reuse
 v2|FREE|100|1004|220|0x1000
+# sized-release evidence on a fresh object: partial, then exact remainder,
+# plus a conflict claim that overshoots the live range of its own object.
+v2|ALLOC|100|1001|230|0x3000|100|1|1|cache;segment
+v2|FREE|100|1001|240|0x3000|30
+v2|FREE|100|1001|250|0x3000|30
+v2|ALLOC|100|1002|260|0x4000|50|1|1|cache;block
+v2|FREE|100|1002|270|0x4000|80

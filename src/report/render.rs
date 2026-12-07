@@ -30,10 +30,12 @@ pub fn render_diff(value: &SnapshotDiff) -> String {
         value.from, value.to, value.retained, value.allocated, value.freed, value.reused,
         value.sampled_delta, value.estimated_delta).unwrap();
     for entry in &value.entries {
-        writeln!(out, "OBJECT kind={} pid={} address=0x{:x} before={} after={} sampled_delta={} estimated_delta={} before_stack={} after_stack={}",
+        writeln!(out, "OBJECT kind={} pid={} address=0x{:x} before={} after={} before_bytes={} after_bytes={} sampled_delta={} estimated_delta={} before_stack={} after_stack={}",
             entry.kind, entry.pid, entry.address,
             entry.before.map(|id| id.to_string()).unwrap_or_else(|| "-".to_owned()),
             entry.after.map(|id| id.to_string()).unwrap_or_else(|| "-".to_owned()),
+            entry.before_size.map(|value| value.to_string()).unwrap_or_else(|| "-".to_owned()),
+            entry.after_size.map(|value| value.to_string()).unwrap_or_else(|| "-".to_owned()),
             entry.sampled_delta, entry.estimated_delta,
             entry.before_stack.as_ref().map(|stack| escape(&stack.folded())).unwrap_or_else(|| "-".to_owned()),
             entry.after_stack.as_ref().map(|stack| escape(&stack.folded())).unwrap_or_else(|| "-".to_owned())).unwrap();
@@ -46,11 +48,20 @@ pub fn render_explanation(value: &AddressExplanation) -> String {
     writeln!(out, "ADDRESS pid={} address=0x{:x} generations={}", value.pid, value.address, value.generations.len()).unwrap();
     for generation in &value.generations {
         let closure = match generation.closure { ClosureReason::Live => "live", ClosureReason::Freed => "freed", ClosureReason::Overwritten => "overwritten" };
-        writeln!(out, "GENERATION id={} allocated_at={} allocation_tid={} released_at={} release_tid={} size={} closure={} stack={}",
+        let release_outcome = generation.release_size
+            .map(|evidence| format!("{}:claimed={}:remaining={}", evidence.outcome, evidence.claimed_size, evidence.remaining_before))
+            .unwrap_or_else(|| "-".to_owned());
+        writeln!(out, "GENERATION id={} allocated_at={} allocation_tid={} released_at={} release_tid={} size={} remaining_size={} released_bytes={} partial_releases={} release_evidence={} closure={} stack={}",
             generation.generation, generation.allocated_at, generation.allocation_tid,
             generation.released_at.map(|value| value.to_string()).unwrap_or_else(|| "-".to_owned()),
             generation.release_tid.map(|value| value.to_string()).unwrap_or_else(|| "-".to_owned()),
-            generation.size, closure, escape(&generation.stack.folded())).unwrap();
+            generation.size, generation.remaining_size, generation.released_bytes,
+            generation.partial_releases.len(), release_outcome, closure, escape(&generation.stack.folded())).unwrap();
+        for evidence in &generation.partial_releases {
+            writeln!(out, "PARTIAL claimed={} remaining_before={} remaining_after={} outcome={}",
+                evidence.claimed_size, evidence.remaining_before,
+                evidence.remaining_before - evidence.claimed_size, evidence.outcome).unwrap();
+        }
     }
     out
 }

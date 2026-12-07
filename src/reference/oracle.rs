@@ -18,12 +18,15 @@ pub struct ReferenceSummary {
     pub estimated_bytes: Fraction,
     pub unknown_frees: usize,
     pub overwritten: usize,
+    pub partial_frees: usize,
+    pub size_conflicts: usize,
 }
 
 #[derive(Clone, Debug)]
 struct OpenObject {
     id: ObjectId,
     size: u64,
+    released: u64,
     probability_num: u64,
     probability_den: u64,
     stack: StackTrace,
@@ -38,6 +41,8 @@ pub fn reference_at(events: &[TraceEvent], cutoff: u64) -> Result<ReferenceSumma
     let mut open = BTreeMap::<(u32, u64), OpenObject>::new();
     let mut unknown_frees = 0usize;
     let mut overwritten = 0usize;
+    let mut partial_frees = 0usize;
+    let mut size_conflicts = 0usize;
     for event in sorted {
         match &event.kind {
             EventKind::Allocate(allocation) => {
@@ -49,13 +54,34 @@ pub fn reference_at(events: &[TraceEvent], cutoff: u64) -> Result<ReferenceSumma
                 open.insert(key, OpenObject {
                     id: ObjectId { pid: allocation.pid, address: allocation.address, generation: *generation },
                     size: allocation.size,
+                    released: 0,
                     probability_num: allocation.probability.numerator(),
                     probability_den: allocation.probability.denominator(),
                     stack: allocation.stack.clone(),
                 });
             }
             EventKind::Free(free) => {
-                if open.remove(&(free.pid, free.address)).is_none() { unknown_frees += 1; }
+                let key = (free.pid, free.address);
+                let Some(object) = open.get_mut(&key) else {
+                    unknown_frees += 1;
+                    continue;
+                };
+                match free.size {
+                    None => { open.remove(&key); }
+                    Some(claimed) => {
+                        let remaining = object.size - object.released;
+                        if claimed < remaining {
+                            // Partial: deduct the verified bytes once and keep the
+                            // generation live with its remaining bytes.
+                            object.released += claimed;
+                            partial_frees += 1;
+                        } else {
+                            if claimed > remaining { size_conflicts += 1; }
+                            // Exact or conflict: close, charging only what remained.
+                            open.remove(&key);
+                        }
+                    }
+                }
             }
             EventKind::Snapshot { .. } | EventKind::Gap { .. } => {}
         }
@@ -64,14 +90,18 @@ pub fn reference_at(events: &[TraceEvent], cutoff: u64) -> Result<ReferenceSumma
     let mut sampled_bytes = 0u128;
     let mut estimated_bytes = Fraction::ZERO;
     for value in open.into_values() {
-        sampled_bytes = sampled_bytes.checked_add(value.size as u128)
+        let remaining = value.size - value.released;
+        sampled_bytes = sampled_bytes.checked_add(remaining as u128)
             .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "reference sampled byte overflow"))?;
         let estimated = Fraction::new(value.probability_den as u128, value.probability_num as u128)
-            .checked_mul_u64(value.size)?;
+            .checked_mul_u64(remaining)?;
         estimated_bytes = estimated_bytes.checked_add(estimated)?;
-        objects.insert(value.id, ReferenceObject { id: value.id, size: value.size, estimated, stack: value.stack });
+        objects.insert(value.id, ReferenceObject { id: value.id, size: remaining, estimated, stack: value.stack });
     }
-    Ok(ReferenceSummary { cutoff, objects, sampled_bytes, estimated_bytes, unknown_frees, overwritten })
+    Ok(ReferenceSummary {
+        cutoff, objects, sampled_bytes, estimated_bytes,
+        unknown_frees, overwritten, partial_frees, size_conflicts,
+    })
 }
 
 #[cfg(test)]

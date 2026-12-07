@@ -40,8 +40,8 @@ pub fn aggregate_live(index: &LifecycleIndex, cutoff: u64) -> Result<AggregatedR
     let mut stacks = BTreeMap::<StackTrace, StackRetention>::new();
 
     for lifetime in index.iter().filter(|value| value.is_live_at(cutoff)) {
-        let sampled = lifetime.size as u128;
-        let estimated = lifetime.weighted_bytes()?;
+        let sampled = lifetime.remaining_size_at(cutoff) as u128;
+        let estimated = lifetime.weighted_bytes_at(cutoff)?;
         live_objects = live_objects.checked_add(1)
             .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "live object count overflow"))?;
         sampled_bytes = sampled_bytes.checked_add(sampled)

@@ -66,9 +66,10 @@ pub fn build_timeline(index: &LifecycleIndex) -> Result<Timeline> {
         for lifetime in index.iter().filter(|value| value.is_live_at(timestamp)) {
             live_objects = live_objects.checked_add(1)
                 .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "timeline live count overflow"))?;
-            sampled_bytes = sampled_bytes.checked_add(lifetime.size as u128)
+            let remaining = lifetime.remaining_size_at(timestamp) as u128;
+            sampled_bytes = sampled_bytes.checked_add(remaining)
                 .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "timeline sampled bytes overflow"))?;
-            let estimated = lifetime.weighted_bytes()?;
+            let estimated = lifetime.weighted_bytes_at(timestamp)?;
             estimated_bytes = estimated_bytes.checked_add(estimated)?;
             let process = processes.entry(lifetime.id.pid).or_insert(ProcessPoint {
                 pid: lifetime.id.pid,
@@ -77,7 +78,7 @@ pub fn build_timeline(index: &LifecycleIndex) -> Result<Timeline> {
                 estimated_bytes: Fraction::ZERO,
             });
             process.live_objects += 1;
-            process.sampled_bytes = process.sampled_bytes.checked_add(lifetime.size as u128)
+            process.sampled_bytes = process.sampled_bytes.checked_add(remaining)
                 .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "timeline process bytes overflow"))?;
             process.estimated_bytes = process.estimated_bytes.checked_add(estimated)?;
         }

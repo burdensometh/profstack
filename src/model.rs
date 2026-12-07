@@ -215,6 +215,9 @@ pub struct FreeEvent {
     pub pid: ProcessId,
     pub tid: ThreadId,
     pub address: Address,
+    /// Optional release size carried by v2 free events. A missing value keeps the
+    /// legacy whole-object free semantics and must never be treated as zero bytes.
+    pub size: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,9 +287,17 @@ pub struct ObjectLifetime {
     pub id: ObjectId,
     pub allocation: EventOrder,
     pub allocation_tid: ThreadId,
+    /// Size recorded at allocation. Never mutated by partial releases.
     pub size: u64,
     pub probability: SamplingProbability,
     pub stack: StackTrace,
+    /// Bytes already removed by sized free events. Each release adds exactly the
+    /// bytes it actually released, so accounting never double-deducts.
+    pub released_bytes: u64,
+    /// Sized-claim evidence for partial releases while the generation stays live.
+    pub partial_releases: Vec<ReleaseSizeEvidence>,
+    /// Sized-claim evidence for the free that finally closes the generation.
+    pub release_size: Option<ReleaseSizeEvidence>,
     pub release: Option<EventOrder>,
     pub release_tid: Option<ThreadId>,
     pub closure: ClosureReason,
@@ -298,13 +309,82 @@ impl ObjectLifetime {
         match self.release { Some(order) => order.timestamp > cutoff, None => true }
     }
 
+    /// Bytes already removed by sized free events at or before the cutoff. Partial
+    /// releases and the closing claim are each counted from their own timestamps,
+    /// so historical cutoffs never observe a release that has not happened yet.
+    pub fn released_bytes_at(&self, cutoff: Timestamp) -> u64 {
+        let mut total = 0u64;
+        for evidence in &self.partial_releases {
+            if evidence.order.timestamp <= cutoff {
+                total = total.saturating_add(evidence.claimed_size);
+            }
+        }
+        if let Some(evidence) = &self.release_size {
+            if evidence.order.timestamp <= cutoff {
+                // The closing claim deducts exactly what was still live at that point.
+                total = total.saturating_add(evidence.remaining_before);
+            }
+        }
+        total.min(self.size)
+    }
+
+    /// Bytes still charged against the heap at the cutoff: allocation minus the
+    /// verified releases observable by then. Never negative and never double-counted.
+    pub fn remaining_size_at(&self, cutoff: Timestamp) -> u64 {
+        self.size - self.released_bytes_at(cutoff)
+    }
+
+    /// Final remaining bytes after every recorded release (zero once fully closed).
+    pub fn remaining_size(&self) -> u64 { self.size - self.released_bytes }
+
+    pub fn weighted_bytes_at(&self, cutoff: Timestamp) -> Result<Fraction> {
+        self.probability.inverse_weight().checked_mul_u64(self.remaining_size_at(cutoff))
+    }
+
     pub fn weighted_bytes(&self) -> Result<Fraction> {
-        self.probability.inverse_weight().checked_mul_u64(self.size)
+        self.probability.inverse_weight().checked_mul_u64(self.remaining_size())
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClosureReason { Live, Freed, Overwritten }
+
+/// Outcome of matching an optional free size against the live generation's
+/// still-releasable bytes. `Unspecified` is the legacy sizeless free.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseSizeOutcome {
+    Unspecified,
+    Exact,
+    Partial,
+    Conflict,
+}
+
+impl ReleaseSizeOutcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Unspecified => "unspecified",
+            Self::Exact => "exact",
+            Self::Partial => "partial",
+            Self::Conflict => "conflict",
+        }
+    }
+}
+
+impl fmt::Display for ReleaseSizeOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Evidence captured when a free event carries a release size. Partial releases
+/// accumulate on the still-live generation; the final claim is stored once on close.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReleaseSizeEvidence {
+    pub order: EventOrder,
+    pub claimed_size: u64,
+    pub remaining_before: u64,
+    pub outcome: ReleaseSizeOutcome,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnomalyKind {
@@ -314,6 +394,8 @@ pub enum AnomalyKind {
     LateEvent,
     MissingStack,
     ObservationGap,
+    PartialFree,
+    FreeSizeConflict,
 }
 
 impl fmt::Display for AnomalyKind {
@@ -325,6 +407,8 @@ impl fmt::Display for AnomalyKind {
             Self::LateEvent => "late_event",
             Self::MissingStack => "missing_stack",
             Self::ObservationGap => "observation_gap",
+            Self::PartialFree => "partial_free",
+            Self::FreeSizeConflict => "free_size_conflict",
         })
     }
 }
@@ -405,6 +489,7 @@ mod tests {
             id: ObjectId { pid: 1, address: 8, generation: 1 },
             allocation: EventOrder::new(10, 0), allocation_tid: 1, size: 4,
             probability: SamplingProbability::always(), stack: StackTrace::unknown(),
+            released_bytes: 0, partial_releases: Vec::new(), release_size: None,
             release: Some(EventOrder::new(20, 1)), release_tid: Some(2), closure: ClosureReason::Freed,
         };
         assert!(lifetime.is_live_at(19));

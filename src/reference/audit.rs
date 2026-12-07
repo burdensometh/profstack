@@ -1,7 +1,7 @@
 use super::reference_at;
 use crate::aggregate::aggregate_live;
 use crate::lifecycle::{replay, ReplayConfig};
-use crate::model::{Fraction, ObjectId, TraceEvent};
+use crate::model::{AnomalyKind, Fraction, ObjectId, TraceEvent};
 use crate::Result;
 use std::collections::BTreeSet;
 
@@ -60,6 +60,15 @@ pub fn audit_trace(events: &[TraceEvent], every_event: bool) -> Result<AuditRepo
                 reference: format_ids(&reference_ids),
             });
         }
+        // Sized-release classifications must agree between the independent engines.
+        let production_partial = count_anomalies(&replayed.anomalies, cutoff, AnomalyKind::PartialFree);
+        let production_conflict = count_anomalies(&replayed.anomalies, cutoff, AnomalyKind::FreeSizeConflict);
+        let production_unknown = count_anomalies(&replayed.anomalies, cutoff, AnomalyKind::UnknownFree);
+        let production_overwritten = count_anomalies(&replayed.anomalies, cutoff, AnomalyKind::OverwrittenAllocation);
+        compare_field(cutoff, "partial_frees", production_partial, reference.partial_frees, &mut mismatches);
+        compare_field(cutoff, "free_size_conflicts", production_conflict, reference.size_conflicts, &mut mismatches);
+        compare_field(cutoff, "unknown_frees", production_unknown, reference.unknown_frees, &mut mismatches);
+        compare_field(cutoff, "overwritten", production_overwritten, reference.overwritten, &mut mismatches);
     }
     Ok(AuditReport {
         checked_cutoffs: cutoffs.len(), checked_objects, mismatches,
@@ -71,6 +80,15 @@ fn compare_field<T: ToString + PartialEq>(cutoff: u64, field: &str, production: 
     if production != reference {
         output.push(AuditMismatch { cutoff, field: field.to_owned(), production: production.to_string(), reference: reference.to_string() });
     }
+}
+
+/// Counts production anomalies of one kind observed at or before the cutoff. The
+/// reference oracle independently replays the same prefix, so the totals align.
+fn count_anomalies(anomalies: &[crate::model::Anomaly], cutoff: u64, kind: AnomalyKind) -> usize {
+    anomalies
+        .iter()
+        .filter(|anomaly| anomaly.kind == kind && anomaly.order.timestamp <= cutoff)
+        .count()
 }
 
 fn format_ids(values: &BTreeSet<ObjectId>) -> String {

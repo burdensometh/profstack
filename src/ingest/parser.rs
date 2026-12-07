@@ -77,13 +77,24 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
             })
         }
         "FREE" => {
-            require_len(fields, 6, "v2 free")?;
+            if fields.len() != 6 && fields.len() != 7 {
+                return Err(ProfError::new(ErrorKind::Parse,
+                    format!("v2 free expects 6 or 7 fields, got {}", fields.len())));
+            }
+            // The release size is only present as a seventh field. Six-field lines
+            // keep the legacy sizeless semantics byte-for-byte.
+            let size = if fields.len() == 7 {
+                Some(positive_raw(fields[6], "free size")?)
+            } else {
+                None
+            };
             Ok(TraceEvent {
                 order: EventOrder::new(number(fields, 4, "timestamp")?, sequence),
                 kind: EventKind::Free(FreeEvent {
                     pid: number(fields, 2, "pid")?,
                     tid: number(fields, 3, "tid")?,
                     address: parse_address(required(fields, 5, "address")?)?,
+                    size,
                 }),
                 source_line: line_number,
                 protocol: ProtocolVersion::V2,
@@ -145,6 +156,7 @@ fn parse_v1(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
                 kind: EventKind::Free(FreeEvent {
                     pid: number(fields, 2, "pid")?, tid: number(fields, 3, "tid")?,
                     address: parse_address(required(fields, 5, "address")?)?,
+                    size: None,
                 }),
                 source_line: line_number,
                 protocol: ProtocolVersion::V1,
@@ -186,6 +198,18 @@ where T: std::str::FromStr + Default + PartialEq,
     }
 }
 
+fn positive_raw<T>(raw: &str, label: &str) -> Result<T>
+where T: std::str::FromStr + Default + PartialEq,
+{
+    let value: T = raw.parse::<T>()
+        .map_err(|_| ProfError::new(ErrorKind::Parse, format!("invalid {label}")))?;
+    if value == T::default() {
+        Err(ProfError::new(ErrorKind::InvalidEvent, format!("{label} must be positive")))
+    } else {
+        Ok(value)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -204,6 +228,34 @@ mod tests {
     fn rejects_zero_size() {
         let error = parse_str("v2|ALLOC|1|1|1|1|0|1|1|x").unwrap_err();
         assert_eq!(error.line, Some(1));
+    }
+
+    #[test]
+    fn free_size_is_optional_and_positive() {
+        let trace = parse_str(
+            "v2|FREE|1|1|10|0x10\n\
+             v2|FREE|1|1|11|0x20|32\n",
+        ).unwrap();
+        let sizes: Vec<Option<u64>> = trace.events.iter().map(|event| match &event.kind {
+            EventKind::Free(free) => free.size,
+            _ => unreachable!(),
+        }).collect();
+        assert_eq!(sizes, vec![None, Some(32)]);
+    }
+
+    #[test]
+    fn rejects_zero_and_bad_field_count_free_size() {
+        assert!(parse_str("v2|FREE|1|1|10|0x10|0").is_err());
+        assert!(parse_str("v2|FREE|1|1|10|0x10|32|extra").is_err());
+    }
+
+    #[test]
+    fn v1_free_never_carries_a_size() {
+        let trace = parse_str("v1|F|1|1|10|0x10").unwrap();
+        match &trace.events[0].kind {
+            EventKind::Free(free) => assert_eq!(free.size, None),
+            _ => unreachable!(),
+        }
     }
 }
 
