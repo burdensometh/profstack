@@ -9,6 +9,12 @@ pub mod lifecycle;
 pub mod model;
 pub mod reference;
 pub mod report;
+pub mod stack;
+
+pub use stack::{
+    FrameId, ResidentStack, StackId, StackInterner, StackResidencyTable, StackTable,
+    StackTableStats,
+};
 
 use std::fmt;
 

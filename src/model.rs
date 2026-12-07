@@ -2,6 +2,15 @@ use crate::{ErrorKind, ProfError, Result};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
+
+// The residency table lives in `crate::stack`; re-exporting it here keeps
+// `profstack::model::StackTable` available for callers that already import the
+// model module.
+pub use crate::stack::{
+    FrameId, ResidentStack, StackId, StackInterner, StackResidencyTable, StackTable,
+    StackTableStats,
+};
 
 pub type Timestamp = u64;
 pub type ProcessId = u32;
@@ -24,18 +33,27 @@ impl EventOrder {
     }
 }
 
+/// An ordered stack trace.
+///
+/// The frame sequence lives in a reference-counted shared slice so that copying
+/// a `StackTrace` (between events, lifetimes, snapshots and reports) only clones
+/// a handle. Content equality, hashing and ordering are exactly the lexicographic
+/// semantics of the underlying frame sequence, identical to the former
+/// `Vec<String>` representation. Traces produced through
+/// [`crate::stack::StackTable`] additionally share one canonical frame slice per
+/// distinct stack across every object, process and snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StackTrace {
-    frames: Vec<String>,
+    frames: Arc<[String]>,
 }
 
 impl StackTrace {
     pub fn new(frames: Vec<String>) -> Self {
-        Self { frames }
+        Self { frames: Arc::from(frames) }
     }
 
     pub fn unknown() -> Self {
-        Self { frames: Vec::new() }
+        Self { frames: Arc::from(Vec::<String>::new()) }
     }
 
     pub fn parse(raw: &str) -> Self {
@@ -52,6 +70,13 @@ impl StackTrace {
     }
 
     pub fn frames(&self) -> &[String] {
+        &self.frames[..]
+    }
+
+    /// Crate-internal view of the shared frame slice, used by residency
+    /// table unit tests to verify canonical handles share one allocation.
+    #[cfg(test)]
+    pub(crate) fn frames_arc(&self) -> &Arc<[String]> {
         &self.frames
     }
 

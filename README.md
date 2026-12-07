@@ -41,6 +41,19 @@ The v1 `sample_rate=N` means probability `1/N`; v2 stores probability directly. 
 
 Events are stable-sorted by `(timestamp, original sequence)`. `--window` changes late-event classification, not this deterministic final order. An object is visible at cutoff `T` when it was allocated at or before `T` and was not released at or before `T`.
 
+## Stack residency table
+
+Deep stacks repeat the same frame strings on every allocation. The production engine routes every parsed stack through `profstack::stack::StackTable`, a content-addressed residency table with two layers:
+
+* frame strings are interned by value (`FrameId`), so identical text is stored once;
+* ordered frame sequences are interned (`StackId`), so equal stacks share one canonical `StackTrace` handle backed by a reference-counted frame slice.
+
+`StackTrace` keeps its previous value semantics — equality, hashing and `Ord` are still lexicographic over frames — so stack identity and every deterministic sort tie-break (retention ranking, stack diff ordering, canonical output) are unchanged. Intern ids are first-seen handles and are never used for ordering. The table is process-agnostic: the same stack in different pids shares one resident entry, while per-process object/byte counts remain keyed by pid in the aggregation maps.
+
+Residency follows the handles. The replay result owns the table for the whole run, and every generation, snapshot, diff entry and explanation clones the shared `StackTrace` handle. Closing a generation through `FREE` or overwrite does not drop its frames while a snapshot or the replay result (with its anomaly evidence) still references them. The independent `reference` engine deliberately keeps its own flat `StackTrace` copies and does not use the table; `benchmark` and `audit` fail on any disagreement with it.
+
+On the reproducible 8-process / 10,000-object workload the table cuts peak RSS roughly a third; on a 120,000-allocation trace with one repeated 48-frame stack the peak RSS drops from about 1.12 GiB (baseline) to about 56 MiB while all reported totals stay identical.
+
 ## Reproducible workload
 
 ```bash

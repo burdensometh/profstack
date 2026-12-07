@@ -2,7 +2,6 @@ use super::{ProcessRetention, RetentionSummary};
 use crate::lifecycle::LifecycleIndex;
 use crate::model::{Fraction, StackTrace};
 use crate::{ErrorKind, ProfError, Result};
-use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,11 +76,6 @@ pub fn aggregate_live(index: &LifecycleIndex, cutoff: u64) -> Result<AggregatedR
     let summary = RetentionSummary { cutoff, live_objects, sampled_bytes, estimated_bytes, processes, stack_count };
     debug_assert_eq!(summary.sampled_bytes, summary.process_sampled_sum());
     Ok(AggregatedRetention { summary, stacks })
-}
-
-pub fn compare_stack_retention(left: &StackRetention, right: &StackRetention) -> Ordering {
-    left.estimated_bytes.cmp(&right.estimated_bytes)
-        .then_with(|| left.sampled_bytes.cmp(&right.sampled_bytes))
 }
 
 #[cfg(test)]

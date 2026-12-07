@@ -1,7 +1,8 @@
 use crate::model::{
     AllocationEvent, EventKind, EventOrder, FreeEvent, ProtocolVersion, SamplingProbability,
-    StackTrace, TraceEvent, TraceMetadata,
+    TraceEvent, TraceMetadata,
 };
+use crate::stack::StackTable;
 use crate::{ErrorKind, ProfError, Result};
 use super::parse_address;
 use std::io::BufRead;
@@ -16,7 +17,10 @@ pub fn parse_str(input: &str) -> Result<ParsedTrace> {
     parse_reader(std::io::Cursor::new(input.as_bytes()))
 }
 
-pub fn parse_reader<R: BufRead>(reader: R) -> Result<ParsedTrace> {
+/// Parse a trace while interning every stack through the caller-provided
+/// residency table. The table stays owned by the caller, so its resident
+/// entries (and stats) remain inspectable after parsing.
+pub fn parse_reader_with_table<R: BufRead>(reader: R, stack_table: &mut StackTable) -> Result<ParsedTrace> {
     let mut events = Vec::new();
     let mut metadata = TraceMetadata::default();
     let mut sequence = 0u64;
@@ -30,7 +34,7 @@ pub fn parse_reader<R: BufRead>(reader: R) -> Result<ParsedTrace> {
             metadata.ignored_lines += 1;
             continue;
         }
-        let event = parse_line(line, line_number, sequence)?;
+        let event = parse_line(line, line_number, sequence, stack_table)?;
         sequence = sequence.checked_add(1)
             .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "event sequence overflow"))?;
         let key = match event.protocol { ProtocolVersion::V1 => "v1", ProtocolVersion::V2 => "v2" };
@@ -41,18 +45,36 @@ pub fn parse_reader<R: BufRead>(reader: R) -> Result<ParsedTrace> {
     Ok(ParsedTrace { events, metadata })
 }
 
-fn parse_line(line: &str, line_number: usize, sequence: u64) -> Result<TraceEvent> {
+pub fn parse_reader<R: BufRead>(reader: R) -> Result<ParsedTrace> {
+    // A per-parse residency table collapses repeated stacks while reading. The
+    // canonical shared handles survive in the returned events even though the
+    // table registry itself is dropped here.
+    let mut stack_table = StackTable::new();
+    parse_reader_with_table(reader, &mut stack_table)
+}
+
+fn parse_line(
+    line: &str,
+    line_number: usize,
+    sequence: u64,
+    stack_table: &mut StackTable,
+) -> Result<TraceEvent> {
     let fields: Vec<&str> = line.split('|').collect();
     let version = fields.first().copied().unwrap_or_default();
     let result = match version {
-        "v1" => parse_v1(&fields, line_number, sequence),
-        "v2" => parse_v2(&fields, line_number, sequence),
+        "v1" => parse_v1(&fields, line_number, sequence, stack_table),
+        "v2" => parse_v2(&fields, line_number, sequence, stack_table),
         _ => Err(ProfError::new(ErrorKind::Parse, format!("unsupported protocol version {version:?}"))),
     };
     result.map_err(|error| if error.line.is_some() { error } else { error.at_line(line_number) })
 }
 
-fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceEvent> {
+fn parse_v2(
+    fields: &[&str],
+    line_number: usize,
+    sequence: u64,
+    stack_table: &mut StackTable,
+) -> Result<TraceEvent> {
     let op = required(fields, 1, "operation")?;
     match op {
         "ALLOC" => {
@@ -70,7 +92,7 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
                     address: parse_address(required(fields, 5, "address")?)?,
                     size: positive(fields, 6, "size")?,
                     probability,
-                    stack: StackTrace::parse(required(fields, 9, "stack")?),
+                    stack: stack_table.intern_raw_stack(required(fields, 9, "stack")?),
                 }),
                 source_line: line_number,
                 protocol: ProtocolVersion::V2,
@@ -118,7 +140,12 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
     }
 }
 
-fn parse_v1(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceEvent> {
+fn parse_v1(
+    fields: &[&str],
+    line_number: usize,
+    sequence: u64,
+    stack_table: &mut StackTable,
+) -> Result<TraceEvent> {
     let op = required(fields, 1, "operation")?;
     match op {
         "A" => {
@@ -132,7 +159,7 @@ fn parse_v1(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
                     address: parse_address(required(fields, 5, "address")?)?,
                     size: positive(fields, 6, "size")?,
                     probability: SamplingProbability::new(1, sample_rate)?,
-                    stack: StackTrace::parse(required(fields, 8, "stack")?),
+                    stack: stack_table.intern_raw_stack(required(fields, 8, "stack")?),
                 }),
                 source_line: line_number,
                 protocol: ProtocolVersion::V1,

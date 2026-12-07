@@ -2,6 +2,7 @@ use super::LifecycleIndex;
 use crate::model::{
     Anomaly, AnomalyKind, ClosureReason, EventKind, ObjectId, ObjectLifetime, TraceEvent,
 };
+use crate::stack::StackTable;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +28,14 @@ pub struct ReplayStats {
 #[derive(Clone, Debug, Default)]
 pub struct ReplayResult {
     pub index: LifecycleIndex,
+    /// The process-wide stack residency table for this replay. It is shared
+    /// across every pid in the trace; equal stacks from different processes
+    /// collapse to one resident entry while per-process statistics stay in the
+    /// aggregation maps. The table (and the canonical handles it holds) keeps
+    /// every interned stack alive for the lifetime of this result, including
+    /// stacks of generations that were freed or overwritten and stacks
+    /// referenced by snapshots derived from the index.
+    pub stack_table: StackTable,
     pub anomalies: Vec<Anomaly>,
     pub snapshots: Vec<(u64, u32, String)>,
     pub stats: ReplayStats,
@@ -45,6 +54,16 @@ pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
         match &event.kind {
             EventKind::Allocate(allocation) => {
                 result.stats.allocations += 1;
+                // Reside the stack in the replay-wide table and keep the
+                // canonical shared handle on the generation. Equal stacks
+                // across objects (and pids) share one frame slice; the table
+                // retains it for the whole replay result.
+                let stack_id = result.stack_table.intern_trace(&allocation.stack);
+                let canonical_stack = result
+                    .stack_table
+                    .trace(stack_id)
+                    .expect("interned stack id always resolves")
+                    .clone();
                 let history = result.index.history_mut(allocation.pid, allocation.address);
                 if let Some(previous) = history.live_mut() {
                     previous.release = Some(event.order);
@@ -67,7 +86,7 @@ pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
                     allocation_tid: allocation.tid,
                     size: allocation.size,
                     probability: allocation.probability,
-                    stack: allocation.stack.clone(),
+                    stack: canonical_stack,
                     release: None,
                     release_tid: None,
                     closure: ClosureReason::Live,
