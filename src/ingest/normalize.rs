@@ -21,6 +21,11 @@ pub fn canonical_line(event: &TraceEvent) -> String {
             alloc.probability.numerator(), alloc.probability.denominator(), alloc.stack.folded()
         ),
         EventKind::Free(free) => format!("v2|FREE|{}|{}|{}|0x{:x}", free.pid, free.tid, ts, free.address),
+        EventKind::Epoch(epoch) => format!(
+            "v2|EPOCH|{}|{}|{}|{}|{}|{}|{}",
+            epoch.pid, epoch.tid, ts, epoch.epoch,
+            epoch.probability.numerator(), epoch.probability.denominator(), epoch.reason
+        ),
         EventKind::Snapshot { pid, tid, label } => format!("v2|SNAPSHOT|{pid}|{tid}|{ts}|{label}"),
         EventKind::Gap { pid, tid, lost, reason } => format!("v2|GAP|{pid}|{tid}|{ts}|{lost}|{reason}"),
     }
@@ -32,6 +37,7 @@ pub struct ValidationSummary {
     pub process_count: usize,
     pub allocation_count: usize,
     pub free_count: usize,
+    pub epoch_count: usize,
     pub snapshot_count: usize,
     pub gap_count: usize,
     pub v1_count: usize,
@@ -59,6 +65,7 @@ pub fn validate_trace(events: &[TraceEvent]) -> ValidationSummary {
         match event.kind {
             EventKind::Allocate(_) => summary.allocation_count += 1,
             EventKind::Free(_) => summary.free_count += 1,
+            EventKind::Epoch(_) => summary.epoch_count += 1,
             EventKind::Snapshot { .. } => summary.snapshot_count += 1,
             EventKind::Gap { .. } => summary.gap_count += 1,
         }

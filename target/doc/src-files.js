@@ -1,0 +1,2 @@
+createSrcSidebar('[["profstack",["",[["aggregate",[],["age.rs","calltree.rs","mod.rs","retention.rs","summary.rs"]],["diff",[],["engine.rs","mod.rs","snapshot.rs","stacks.rs"]],["ingest",[],["legacy.rs","mod.rs","normalize.rs","parser.rs","reorder.rs"]],["lifecycle",[],["engine.rs","index.rs","mod.rs","timeline.rs"]],["reference",[],["audit.rs","mod.rs","oracle.rs","workload.rs"]],["report",[],["anomaly.rs","mod.rs","render.rs","service.rs"]]],["epoch.rs","lib.rs","model.rs"]]]]');
+//{"start":19,"fragment_lengths":[463]}

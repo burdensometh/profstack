@@ -1,3 +1,4 @@
+use crate::epoch::EpochContribution;
 use crate::model::{Fraction, ProcessId};
 use std::collections::BTreeMap;
 
@@ -32,6 +33,9 @@ pub struct RetentionSummary {
     pub estimated_bytes: Fraction,
     pub processes: BTreeMap<ProcessId, ProcessRetention>,
     pub stack_count: usize,
+    /// Per-`(pid, epoch)` contribution of live objects. Folding these rows
+    /// reproduces `live_objects`, `sampled_bytes` and `estimated_bytes`.
+    pub epoch_contributions: Vec<EpochContribution>,
 }
 
 impl RetentionSummary {
@@ -40,6 +44,14 @@ impl RetentionSummary {
 
     pub fn process_sampled_sum(&self) -> u128 {
         self.processes.values().map(|value| value.sampled_bytes).sum()
+    }
+
+    pub fn epoch_sampled_sum(&self) -> u128 {
+        self.epoch_contributions.iter().map(|value| value.sampled_bytes).sum()
+    }
+
+    pub fn epoch_object_sum(&self) -> usize {
+        self.epoch_contributions.iter().map(|value| value.live_objects).sum()
     }
 }
 

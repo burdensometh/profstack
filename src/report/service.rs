@@ -1,5 +1,5 @@
 use crate::lifecycle::LifecycleIndex;
-use crate::model::{Address, ClosureReason, ProcessId, StackTrace};
+use crate::model::{Address, ClosureReason, EpochId, ProcessId, StackTrace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExplainGeneration {
@@ -9,6 +9,9 @@ pub struct ExplainGeneration {
     pub released_at: Option<u64>,
     pub release_tid: Option<u32>,
     pub size: u64,
+    pub epoch: EpochId,
+    pub probability_numerator: u64,
+    pub probability_denominator: u64,
     pub stack: StackTrace,
     pub closure: ClosureReason,
 }
@@ -29,6 +32,9 @@ pub fn explain_address(index: &LifecycleIndex, pid: ProcessId, address: Address)
             released_at: value.release.map(|order| order.timestamp),
             release_tid: value.release_tid,
             size: value.size,
+            epoch: value.epoch,
+            probability_numerator: value.probability.numerator(),
+            probability_denominator: value.probability.denominator(),
             stack: value.stack.clone(),
             closure: value.closure,
         }).collect()

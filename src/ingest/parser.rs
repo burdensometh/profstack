@@ -1,6 +1,6 @@
 use crate::model::{
-    AllocationEvent, EventKind, EventOrder, FreeEvent, ProtocolVersion, SamplingProbability,
-    StackTrace, TraceEvent, TraceMetadata,
+    AllocationEvent, EpochEvent, EventKind, EventOrder, FreeEvent, ProtocolVersion,
+    SamplingProbability, StackTrace, TraceEvent, TraceMetadata, IMPLICIT_EPOCH_ID,
 };
 use crate::{ErrorKind, ProfError, Result};
 use super::parse_address;
@@ -114,6 +114,30 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
                 protocol: ProtocolVersion::V2,
             })
         }
+        "EPOCH" => {
+            require_len(fields, 9, "v2 epoch")?;
+            let epoch: u64 = positive(fields, 5, "epoch id")?;
+            if epoch == IMPLICIT_EPOCH_ID {
+                return Err(ProfError::new(ErrorKind::InvalidEvent,
+                    "epoch id zero is reserved for the implicit epoch"));
+            }
+            let probability = SamplingProbability::new(
+                number(fields, 6, "sampling numerator")?,
+                number(fields, 7, "sampling denominator")?,
+            )?;
+            Ok(TraceEvent {
+                order: EventOrder::new(number(fields, 4, "timestamp")?, sequence),
+                kind: EventKind::Epoch(EpochEvent {
+                    pid: number(fields, 2, "pid")?,
+                    tid: number(fields, 3, "tid")?,
+                    epoch,
+                    probability,
+                    reason: required(fields, 8, "epoch reason")?.to_owned(),
+                }),
+                source_line: line_number,
+                protocol: ProtocolVersion::V2,
+            })
+        }
         _ => Err(ProfError::new(ErrorKind::Parse, format!("unknown v2 operation {op:?}"))),
     }
 }
@@ -203,6 +227,34 @@ mod tests {
     #[test]
     fn rejects_zero_size() {
         let error = parse_str("v2|ALLOC|1|1|1|1|0|1|1|x").unwrap_err();
+        assert_eq!(error.line, Some(1));
+    }
+
+    #[test]
+    fn parses_epoch_declarations() {
+        let parsed = parse_str("v2|EPOCH|1|2|10|3|1|4|rate-switch\n").unwrap();
+        match &parsed.events[0].kind {
+            EventKind::Epoch(epoch) => {
+                assert_eq!(epoch.pid, 1);
+                assert_eq!(epoch.tid, 2);
+                assert_eq!(epoch.epoch, 3);
+                assert_eq!(epoch.probability.numerator(), 1);
+                assert_eq!(epoch.probability.denominator(), 4);
+                assert_eq!(epoch.reason, "rate-switch");
+            }
+            other => panic!("expected epoch event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_reserved_implicit_epoch_id() {
+        let error = parse_str("v2|EPOCH|1|1|1|0|1|4|x").unwrap_err();
+        assert_eq!(error.line, Some(1));
+    }
+
+    #[test]
+    fn rejects_malformed_epoch_field_count() {
+        let error = parse_str("v2|EPOCH|1|1|1|2|1|4").unwrap_err();
         assert_eq!(error.line, Some(1));
     }
 }

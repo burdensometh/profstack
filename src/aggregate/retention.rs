@@ -1,4 +1,5 @@
 use super::{ProcessRetention, RetentionSummary};
+use crate::epoch::{fold_contributions, ContributionItem};
 use crate::lifecycle::LifecycleIndex;
 use crate::model::{Fraction, StackTrace};
 use crate::{ErrorKind, ProfError, Result};
@@ -38,6 +39,7 @@ pub fn aggregate_live(index: &LifecycleIndex, cutoff: u64) -> Result<AggregatedR
     let mut estimated_bytes = Fraction::ZERO;
     let mut processes = BTreeMap::<u32, ProcessRetention>::new();
     let mut stacks = BTreeMap::<StackTrace, StackRetention>::new();
+    let mut epoch_items = Vec::new();
 
     for lifetime in index.iter().filter(|value| value.is_live_at(cutoff)) {
         let sampled = lifetime.size as u128;
@@ -64,8 +66,16 @@ pub fn aggregate_live(index: &LifecycleIndex, cutoff: u64) -> Result<AggregatedR
             .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "stack sampled byte count overflow"))?;
         stack.estimated_bytes = stack.estimated_bytes.checked_add(estimated)?;
         *stack.processes.entry(lifetime.id.pid).or_default() += 1;
+
+        epoch_items.push(ContributionItem {
+            pid: lifetime.id.pid,
+            epoch: lifetime.epoch,
+            sampled_bytes: sampled,
+            estimated_bytes: estimated,
+        });
     }
 
+    let epoch_contributions = fold_contributions(epoch_items)?;
     let mut stacks: Vec<_> = stacks.into_values().collect();
     stacks.sort_by(|left, right| {
         right.estimated_bytes.cmp(&left.estimated_bytes)
@@ -74,8 +84,15 @@ pub fn aggregate_live(index: &LifecycleIndex, cutoff: u64) -> Result<AggregatedR
     });
     let stack_count = stacks.len();
 
-    let summary = RetentionSummary { cutoff, live_objects, sampled_bytes, estimated_bytes, processes, stack_count };
+    let summary = RetentionSummary {
+        cutoff, live_objects, sampled_bytes, estimated_bytes, processes, stack_count, epoch_contributions,
+    };
     debug_assert_eq!(summary.sampled_bytes, summary.process_sampled_sum());
+    debug_assert_eq!(summary.sampled_bytes, summary.epoch_sampled_sum());
+    debug_assert_eq!(summary.live_objects, summary.epoch_object_sum());
+    let epoch_estimated_sum = summary.epoch_contributions.iter()
+        .try_fold(Fraction::ZERO, |acc, row| acc.checked_add(row.estimated_bytes))?;
+    debug_assert_eq!(summary.estimated_bytes, epoch_estimated_sum);
     Ok(AggregatedRetention { summary, stacks })
 }
 

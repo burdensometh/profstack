@@ -8,6 +8,12 @@ pub type ProcessId = u32;
 pub type ThreadId = u32;
 pub type Address = u64;
 
+/// Sampling epochs are numbered per process. Explicit `EPOCH` events must use
+/// positive ids. Id zero is reserved for the implicit epoch in effect before any
+/// explicit epoch declaration has been replayed for a process.
+pub type EpochId = u64;
+pub const IMPLICIT_EPOCH_ID: EpochId = 0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EventOrder {
     pub timestamp: Timestamp,
@@ -192,6 +198,26 @@ impl SignedFraction {
     }
     pub fn negative(self) -> bool { self.negative }
     pub fn magnitude(self) -> Fraction { self.magnitude }
+
+    pub fn checked_add(self, other: Self) -> Result<Self> {
+        let denominator = self.magnitude.denominator().checked_mul(other.magnitude.denominator())
+            .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "signed fraction denominator overflow"))?;
+        let scale = |value: SignedFraction| -> Result<u128> {
+            let factor = denominator / value.magnitude.denominator();
+            value.magnitude.numerator().checked_mul(factor)
+                .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "signed fraction addition overflow"))
+        };
+        let left = scale(self)?;
+        let right = scale(other)?;
+        if self.negative == other.negative {
+            Ok(SignedFraction::new(self.negative, left.checked_add(right)
+                .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "signed fraction addition overflow"))?, denominator))
+        } else if left >= right {
+            Ok(SignedFraction::new(self.negative, left - right, denominator))
+        } else {
+            Ok(SignedFraction::new(other.negative, right - left, denominator))
+        }
+    }
 }
 
 impl fmt::Display for SignedFraction {
@@ -217,10 +243,24 @@ pub struct FreeEvent {
     pub address: Address,
 }
 
+/// A declared sampling-epoch change. Epochs are scoped per process: an epoch
+/// becomes the active epoch for its process at the event's replay position and
+/// applies only to allocations replayed afterwards. Existing objects keep the
+/// epoch and probability they were allocated with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EpochEvent {
+    pub pid: ProcessId,
+    pub tid: ThreadId,
+    pub epoch: EpochId,
+    pub probability: SamplingProbability,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventKind {
     Allocate(AllocationEvent),
     Free(FreeEvent),
+    Epoch(EpochEvent),
     Snapshot { pid: ProcessId, tid: ThreadId, label: String },
     Gap { pid: ProcessId, tid: ThreadId, lost: u64, reason: String },
 }
@@ -230,6 +270,7 @@ impl EventKind {
         match self {
             Self::Allocate(event) => event.pid,
             Self::Free(event) => event.pid,
+            Self::Epoch(event) => event.pid,
             Self::Snapshot { pid, .. } | Self::Gap { pid, .. } => *pid,
         }
     }
@@ -237,6 +278,7 @@ impl EventKind {
         match self {
             Self::Allocate(event) => event.tid,
             Self::Free(event) => event.tid,
+            Self::Epoch(event) => event.tid,
             Self::Snapshot { tid, .. } | Self::Gap { tid, .. } => *tid,
         }
     }
@@ -244,8 +286,9 @@ impl EventKind {
         match self {
             Self::Free(_) => 0,
             Self::Allocate(_) => 1,
-            Self::Gap { .. } => 2,
-            Self::Snapshot { .. } => 3,
+            Self::Epoch(_) => 2,
+            Self::Gap { .. } => 3,
+            Self::Snapshot { .. } => 4,
         }
     }
 }
@@ -286,6 +329,10 @@ pub struct ObjectLifetime {
     pub allocation_tid: ThreadId,
     pub size: u64,
     pub probability: SamplingProbability,
+    /// Epoch that was active for the object's process when the allocation was
+    /// replayed. Pinned for the object's whole lifetime; later epoch changes
+    /// never touch this value.
+    pub epoch: EpochId,
     pub stack: StackTrace,
     pub release: Option<EventOrder>,
     pub release_tid: Option<ThreadId>,
@@ -314,6 +361,8 @@ pub enum AnomalyKind {
     LateEvent,
     MissingStack,
     ObservationGap,
+    DuplicateSamplingEpoch,
+    SamplingEpochMismatch,
 }
 
 impl fmt::Display for AnomalyKind {
@@ -325,6 +374,8 @@ impl fmt::Display for AnomalyKind {
             Self::LateEvent => "late_event",
             Self::MissingStack => "missing_stack",
             Self::ObservationGap => "observation_gap",
+            Self::DuplicateSamplingEpoch => "duplicate_sampling_epoch",
+            Self::SamplingEpochMismatch => "sampling_epoch_mismatch",
         })
     }
 }
@@ -404,7 +455,7 @@ mod tests {
         let lifetime = ObjectLifetime {
             id: ObjectId { pid: 1, address: 8, generation: 1 },
             allocation: EventOrder::new(10, 0), allocation_tid: 1, size: 4,
-            probability: SamplingProbability::always(), stack: StackTrace::unknown(),
+            probability: SamplingProbability::always(), epoch: IMPLICIT_EPOCH_ID, stack: StackTrace::unknown(),
             release: Some(EventOrder::new(20, 1)), release_tid: Some(2), closure: ClosureReason::Freed,
         };
         assert!(lifetime.is_live_at(19));

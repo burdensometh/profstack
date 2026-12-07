@@ -1,5 +1,6 @@
 use super::HeapSnapshot;
-use crate::model::{Address, Fraction, ObjectId, ProcessId, SignedFraction, StackTrace};
+use crate::epoch::{diff_contributions, EpochDelta};
+use crate::model::{Address, ObjectId, ProcessId, SignedFraction, StackTrace};
 use crate::{ErrorKind, ProfError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -37,6 +38,9 @@ pub struct SnapshotDiff {
     pub reused: usize,
     pub sampled_delta: i128,
     pub estimated_delta: SignedFraction,
+    /// Signed change per `(pid, epoch)`. Folding these rows reproduces
+    /// `sampled_delta` and `estimated_delta` exactly.
+    pub epoch_deltas: Vec<EpochDelta>,
 }
 
 pub fn diff_snapshots(before: &HeapSnapshot, after: &HeapSnapshot) -> Result<SnapshotDiff> {
@@ -99,8 +103,29 @@ pub fn diff_snapshots(before: &HeapSnapshot, after: &HeapSnapshot) -> Result<Sna
     }
     let sampled_delta = signed_delta(before.summary.sampled_bytes, after.summary.sampled_bytes)?;
     let estimated_delta = after.summary.estimated_bytes.checked_sub(before.summary.estimated_bytes)?;
+    let epoch_deltas = diff_contributions(
+        &before.summary.epoch_contributions,
+        &after.summary.epoch_contributions,
+    )?;
     entries.sort_by_key(|entry| (entry.pid, entry.address, entry.kind));
-    Ok(SnapshotDiff { from: before.cutoff, to: after.cutoff, entries, retained, allocated, freed, reused, sampled_delta, estimated_delta })
+
+    // Conservation: the per-epoch breakdown must sum back to the headline deltas.
+    debug_assert_eq!(
+        epoch_deltas.iter().map(|row| row.sampled_delta).sum::<i128>(),
+        sampled_delta,
+        "epoch sampled deltas must conserve the snapshot sampled delta",
+    );
+    let epoch_estimated_sum = epoch_deltas.iter()
+        .try_fold(SignedFraction::new(false, 0, 1), |acc, row| acc.checked_add(row.estimated_delta))?;
+    debug_assert_eq!(
+        epoch_estimated_sum, estimated_delta,
+        "epoch estimated deltas must conserve the snapshot estimated delta",
+    );
+
+    Ok(SnapshotDiff {
+        from: before.cutoff, to: after.cutoff, entries, retained, allocated, freed, reused,
+        sampled_delta, estimated_delta, epoch_deltas,
+    })
 }
 
 fn address_map(snapshot: &HeapSnapshot) -> BTreeMap<(ProcessId, Address), ObjectId> {
@@ -133,5 +158,30 @@ mod tests {
         assert_eq!(value.retained, 0);
         assert_eq!(value.entries[0].before.unwrap().generation, 1);
         assert_eq!(value.entries[0].after.unwrap().generation, 2);
+    }
+
+    #[test]
+    fn epoch_deltas_partition_the_headline_delta() {
+        let parsed = parse_str(
+            "v2|EPOCH|1|1|1|1|1|2|startup\n\
+             v2|ALLOC|1|1|2|0x10|10|1|2|a\n\
+             v2|EPOCH|1|1|5|2|1|1|switch\n\
+             v2|ALLOC|1|1|6|0x20|10|1|1|b\n\
+             v2|FREE|1|1|8|0x10",
+        ).unwrap();
+        let replay = replay(&order_events(parsed.events, ReorderConfig::default()).events, ReplayConfig::default());
+        let before = capture_snapshot(&replay.index, 6).unwrap();
+        let after = capture_snapshot(&replay.index, 8).unwrap();
+        let value = diff_snapshots(&before, &after).unwrap();
+        // Epoch 1 loses a 10-byte object weighted at 20; epoch 2 keeps its 10/1 object.
+        let epoch1 = value.epoch_deltas.iter().find(|row| row.epoch == 1).unwrap();
+        assert_eq!(epoch1.sampled_delta, -10);
+        assert_eq!(epoch1.estimated_delta.to_string(), "-20");
+        let epoch2 = value.epoch_deltas.iter().find(|row| row.epoch == 2).unwrap();
+        assert_eq!(epoch2.sampled_delta, 0);
+        assert_eq!(value.sampled_delta, -10);
+        assert_eq!(value.estimated_delta.to_string(), "-20");
+        let folded_sampled: i128 = value.epoch_deltas.iter().map(|row| row.sampled_delta).sum();
+        assert_eq!(folded_sampled, value.sampled_delta);
     }
 }

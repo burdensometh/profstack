@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["DiffKind"],"fn":["capture_snapshot","diff_snapshots","diff_stacks"],"struct":["DiffEntry","HeapSnapshot","SnapshotDiff","StackDelta","StackDiff"]};

@@ -24,6 +24,7 @@ fn run(args: Vec<String>) -> Result<()> {
         "replay" => command_replay(&args[1..]),
         "diff" => command_diff(&args[1..]),
         "explain" => command_explain(&args[1..]),
+        "epochs" => command_epochs(&args[1..]),
         "validate" => command_validate(&args[1..]),
         "canonicalize" => command_canonicalize(&args[1..]),
         "reference" => command_reference(&args[1..]),
@@ -76,6 +77,30 @@ fn command_explain(args: &[String]) -> Result<()> {
     let (ordered, _) = load(path, 0)?;
     let state = replay(&ordered, ReplayConfig::default());
     print!("{}", render_explanation(&explain_address(&state.index, pid, address)));
+    Ok(())
+}
+
+fn command_epochs(args: &[String]) -> Result<()> {
+    let path = required(args, 0, "trace path")?;
+    let (ordered, late_anomalies) = load(path, option_u64(args, "--window")?.unwrap_or(0))?;
+    let state = replay(&ordered, ReplayConfig::default());
+    println!("EPOCHS declarations={} processes={} anomalies={}",
+        state.epochs.declarations().len(),
+        state.epochs.declarations().iter().map(|value| value.pid).collect::<std::collections::BTreeSet<_>>().len(),
+        state.anomalies.len() + late_anomalies);
+    for declaration in state.epochs.declarations() {
+        println!("EPOCH pid={} epoch={} timestamp={} sequence={} probability={}/{} reason={}",
+            declaration.pid, declaration.epoch, declaration.order.timestamp, declaration.order.sequence,
+            declaration.probability.numerator(), declaration.probability.denominator(),
+            declaration.reason.replace(' ', "\\s"));
+    }
+    for anomaly in state.anomalies.iter()
+        .filter(|anomaly| matches!(anomaly.kind,
+            profstack::model::AnomalyKind::DuplicateSamplingEpoch | profstack::model::AnomalyKind::SamplingEpochMismatch))
+    {
+        println!("ANOMALY kind={} pid={} timestamp={} detail={}",
+            anomaly.kind, anomaly.pid, anomaly.order.timestamp, anomaly.detail.replace(' ', "\\s"));
+    }
     Ok(())
 }
 
@@ -169,6 +194,7 @@ fn command_generate(args: &[String]) -> Result<()> {
         reuse_every: option_u32(args, "--reuse")?.unwrap_or(7),
         sampling_denominator: option_u64(args, "--sampling-denominator")?.unwrap_or(16),
         seed: option_u64(args, "--seed")?.unwrap_or(1),
+        epoch_interval: option_u32(args, "--epoch-interval")?.unwrap_or(0),
     };
     write_new(output, generate_workload(config).as_bytes())
 }
@@ -234,5 +260,5 @@ fn parse_u64(value: &str, label: &str) -> Result<u64> { value.parse().map_err(|_
 fn parse_u32(value: &str, label: &str) -> Result<u32> { value.parse().map_err(|_| ProfError::new(ErrorKind::Query, format!("invalid {label}"))) }
 
 fn print_help() {
-    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]");
+    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS\n  epochs TRACE [--window NS]\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N] [--epoch-interval N]\n  benchmark TRACE [--iterations N] [--window NS]");
 }

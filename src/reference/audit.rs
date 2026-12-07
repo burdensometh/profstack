@@ -60,6 +60,11 @@ pub fn audit_trace(events: &[TraceEvent], every_event: bool) -> Result<AuditRepo
                 reference: format_ids(&reference_ids),
             });
         }
+        for id in production_ids.intersection(&reference_ids) {
+            let production_epoch = replayed.index.object(*id).expect("production object").epoch;
+            let reference_epoch = reference.objects[id].epoch;
+            compare_field(cutoff, &format!("epoch:{id}"), production_epoch, reference_epoch, &mut mismatches);
+        }
     }
     Ok(AuditReport {
         checked_cutoffs: cutoffs.len(), checked_objects, mismatches,

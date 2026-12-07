@@ -72,6 +72,7 @@ fn deterministic_workload_audits_at_every_timestamp() {
         reuse_every: 5,
         sampling_denominator: 8,
         seed: 99,
+        epoch_interval: 0,
     });
     let (events, _) = replay_text(&text);
     let report = audit_trace(&events, true).unwrap();

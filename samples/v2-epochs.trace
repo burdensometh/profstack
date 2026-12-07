@@ -1,0 +1,19 @@
+# Sampling-epoch switches, per-process scoping, a late epoch declaration and a mismatch.
+# EPOCH fields: v2|EPOCH|pid|tid|timestamp|epoch_id|num|den|reason
+v2|EPOCH|100|1001|90|1|1|4|startup-rate
+v2|ALLOC|100|1001|100|0x1000|64|1|4|api;decode
+v2|ALLOC|100|1002|105|0x2000|24|1|4|api;cache
+v2|EPOCH|100|1001|110|2|1|2|coarse-window
+v2|ALLOC|100|1003|115|0x3000|40|1|2|worker;batch
+v2|EPOCH|101|1011|118|1|1|1|always-sample
+v2|ALLOC|101|1011|120|0x1000|11|1|1|sidecar;queue
+v2|SNAPSHOT|100|1001|120|before-late-epoch
+v2|FREE|100|1099|130|0x1000
+v2|ALLOC|100|1003|140|0x1000|16|1|2|worker;batch
+v2|EPOCH|100|1001|135|3|1|8|late-declaration
+v2|ALLOC|100|1004|150|0x4000|32|1|8|worker;net
+v2|ALLOC|100|1005|160|0x5000|8|1|2|api;cache
+v2|GAP|100|1003|170|2|ring-overrun
+v2|FREE|101|1012|180|0x1000
+v2|SNAPSHOT|100|1001|200|after-windows
+v2|FREE|100|1004|220|0x1000

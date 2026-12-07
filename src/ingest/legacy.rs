@@ -15,8 +15,8 @@ pub fn serialize_v1(event: &TraceEvent) -> Result<String> {
             ))
         }
         EventKind::Free(free) => Ok(format!("v1|F|{}|{}|{}|0x{:x}", free.pid, free.tid, ts, free.address)),
-        EventKind::Snapshot { .. } | EventKind::Gap { .. } => {
-            Err(ProfError::new(ErrorKind::InvalidEvent, "v1 does not support snapshots or gaps"))
+        EventKind::Snapshot { .. } | EventKind::Gap { .. } | EventKind::Epoch(_) => {
+            Err(ProfError::new(ErrorKind::InvalidEvent, "v1 does not support snapshots, gaps or epochs"))
         }
     }
 }

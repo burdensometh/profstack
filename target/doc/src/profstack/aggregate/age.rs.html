@@ -1,0 +1,80 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><meta name="generator" content="rustdoc"><meta name="description" content="Source of the Rust file `src/aggregate/age.rs`."><title>age.rs - source</title><script>if(window.location.protocol!=="file:")document.head.insertAdjacentHTML("beforeend","SourceSerif4-Regular-6b053e98.ttf.woff2,FiraSans-Italic-81dc35de.woff2,FiraSans-Regular-0fe48ade.woff2,FiraSans-MediumItalic-ccf7e434.woff2,FiraSans-Medium-e1aa3f0a.woff2,SourceCodePro-Regular-8badfe75.ttf.woff2,SourceCodePro-Semibold-aa29a496.ttf.woff2".split(",").map(f=>`<link rel="preload" as="font" type="font/woff2" crossorigin href="../../../static.files/${f}">`).join(""))</script><link rel="stylesheet" href="../../../static.files/normalize-9960930a.css"><link rel="stylesheet" href="../../../static.files/rustdoc-84e720fa.css"><meta name="rustdoc-vars" data-root-path="../../../" data-static-root-path="../../../static.files/" data-current-crate="profstack" data-themes="" data-resource-suffix="" data-rustdoc-version="1.89.0 (29483883e 2025-08-04)" data-channel="1.89.0" data-search-js="search-92309212.js" data-settings-js="settings-5514c975.js" ><script src="../../../static.files/storage-4e99c027.js"></script><script defer src="../../../static.files/src-script-813739b1.js"></script><script defer src="../../../src-files.js"></script><script defer src="../../../static.files/main-fd3af306.js"></script><noscript><link rel="stylesheet" href="../../../static.files/noscript-32bb7600.css"></noscript><link rel="alternate icon" type="image/png" href="../../../static.files/favicon-32x32-6580c154.png"><link rel="icon" type="image/svg+xml" href="../../../static.files/favicon-044be391.svg"></head><body class="rustdoc src"><!--[if lte IE 11]><div class="warning">This old browser is unsupported and will most likely display funky things.</div><![endif]--><nav class="sidebar"><div class="src-sidebar-title"><h2>Files</h2></div></nav><div class="sidebar-resizer" title="Drag to resize sidebar"></div><main><rustdoc-search></rustdoc-search><section id="main-content" class="content"><div class="main-heading"><h1><div class="sub-heading">profstack/aggregate/</div>age.rs</h1><rustdoc-toolbar></rustdoc-toolbar></div><div class="example-wrap digits-2"><pre class="rust"><code><a href=#1 id=1 data-nosnippet>1</a><span class="kw">use </span><span class="kw">crate</span>::lifecycle::LifecycleIndex;
+<a href=#2 id=2 data-nosnippet>2</a><span class="kw">use </span><span class="kw">crate</span>::model::Fraction;
+<a href=#3 id=3 data-nosnippet>3</a><span class="kw">use crate</span>::{ErrorKind, ProfError, <span class="prelude-ty">Result</span>};
+<a href=#4 id=4 data-nosnippet>4</a>
+<a href=#5 id=5 data-nosnippet>5</a><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
+<a href=#6 id=6 data-nosnippet>6</a></span><span class="kw">pub struct </span>AgeBand {
+<a href=#7 id=7 data-nosnippet>7</a>    <span class="kw">pub </span>lower_inclusive_ns: u64,
+<a href=#8 id=8 data-nosnippet>8</a>    <span class="kw">pub </span>upper_exclusive_ns: <span class="prelude-ty">Option</span>&lt;u64&gt;,
+<a href=#9 id=9 data-nosnippet>9</a>    <span class="kw">pub </span>live_objects: usize,
+<a href=#10 id=10 data-nosnippet>10</a>    <span class="kw">pub </span>sampled_bytes: u128,
+<a href=#11 id=11 data-nosnippet>11</a>    <span class="kw">pub </span>estimated_bytes: Fraction,
+<a href=#12 id=12 data-nosnippet>12</a>}
+<a href=#13 id=13 data-nosnippet>13</a>
+<a href=#14 id=14 data-nosnippet>14</a><span class="kw">impl </span>AgeBand {
+<a href=#15 id=15 data-nosnippet>15</a>    <span class="kw">fn </span>contains(<span class="kw-2">&amp;</span><span class="self">self</span>, age: u64) -&gt; bool {
+<a href=#16 id=16 data-nosnippet>16</a>        age &gt;= <span class="self">self</span>.lower_inclusive_ns &amp;&amp; <span class="self">self</span>.upper_exclusive_ns.map_or(<span class="bool-val">true</span>, |upper| age &lt; upper)
+<a href=#17 id=17 data-nosnippet>17</a>    }
+<a href=#18 id=18 data-nosnippet>18</a>}
+<a href=#19 id=19 data-nosnippet>19</a>
+<a href=#20 id=20 data-nosnippet>20</a><span class="attr">#[derive(Clone, Debug, PartialEq, Eq)]
+<a href=#21 id=21 data-nosnippet>21</a></span><span class="kw">pub struct </span>AgeDistribution {
+<a href=#22 id=22 data-nosnippet>22</a>    <span class="kw">pub </span>cutoff: u64,
+<a href=#23 id=23 data-nosnippet>23</a>    <span class="kw">pub </span>bands: Vec&lt;AgeBand&gt;,
+<a href=#24 id=24 data-nosnippet>24</a>    <span class="kw">pub </span>total_objects: usize,
+<a href=#25 id=25 data-nosnippet>25</a>    <span class="kw">pub </span>total_sampled_bytes: u128,
+<a href=#26 id=26 data-nosnippet>26</a>    <span class="kw">pub </span>total_estimated_bytes: Fraction,
+<a href=#27 id=27 data-nosnippet>27</a>}
+<a href=#28 id=28 data-nosnippet>28</a>
+<a href=#29 id=29 data-nosnippet>29</a><span class="kw">pub fn </span>age_distribution(index: <span class="kw-2">&amp;</span>LifecycleIndex, cutoff: u64, boundaries: <span class="kw-2">&amp;</span>[u64]) -&gt; <span class="prelude-ty">Result</span>&lt;AgeDistribution&gt; {
+<a href=#30 id=30 data-nosnippet>30</a>    <span class="kw">let </span><span class="kw-2">mut </span>sorted = boundaries.to_vec();
+<a href=#31 id=31 data-nosnippet>31</a>    sorted.sort_unstable();
+<a href=#32 id=32 data-nosnippet>32</a>    sorted.dedup();
+<a href=#33 id=33 data-nosnippet>33</a>    <span class="kw">if </span>sorted.first().copied() != <span class="prelude-val">Some</span>(<span class="number">0</span>) { sorted.insert(<span class="number">0</span>, <span class="number">0</span>); }
+<a href=#34 id=34 data-nosnippet>34</a>    <span class="kw">let </span><span class="kw-2">mut </span>bands = Vec::new();
+<a href=#35 id=35 data-nosnippet>35</a>    <span class="kw">for </span>(index, lower) <span class="kw">in </span>sorted.iter().copied().enumerate() {
+<a href=#36 id=36 data-nosnippet>36</a>        bands.push(AgeBand {
+<a href=#37 id=37 data-nosnippet>37</a>            lower_inclusive_ns: lower,
+<a href=#38 id=38 data-nosnippet>38</a>            upper_exclusive_ns: sorted.get(index + <span class="number">1</span>).copied(),
+<a href=#39 id=39 data-nosnippet>39</a>            live_objects: <span class="number">0</span>,
+<a href=#40 id=40 data-nosnippet>40</a>            sampled_bytes: <span class="number">0</span>,
+<a href=#41 id=41 data-nosnippet>41</a>            estimated_bytes: Fraction::ZERO,
+<a href=#42 id=42 data-nosnippet>42</a>        });
+<a href=#43 id=43 data-nosnippet>43</a>    }
+<a href=#44 id=44 data-nosnippet>44</a>    <span class="kw">let </span><span class="kw-2">mut </span>total_objects = <span class="number">0usize</span>;
+<a href=#45 id=45 data-nosnippet>45</a>    <span class="kw">let </span><span class="kw-2">mut </span>total_sampled_bytes = <span class="number">0u128</span>;
+<a href=#46 id=46 data-nosnippet>46</a>    <span class="kw">let </span><span class="kw-2">mut </span>total_estimated_bytes = Fraction::ZERO;
+<a href=#47 id=47 data-nosnippet>47</a>    <span class="kw">for </span>lifetime <span class="kw">in </span>index.iter().filter(|value| value.is_live_at(cutoff)) {
+<a href=#48 id=48 data-nosnippet>48</a>        <span class="kw">let </span>age = cutoff.saturating_sub(lifetime.allocation.timestamp);
+<a href=#49 id=49 data-nosnippet>49</a>        <span class="kw">let </span>band = bands.iter_mut().rev().find(|band| band.contains(age))
+<a href=#50 id=50 data-nosnippet>50</a>            .ok_or_else(|| ProfError::new(ErrorKind::Query, <span class="string">"age did not fit a configured band"</span>))<span class="question-mark">?</span>;
+<a href=#51 id=51 data-nosnippet>51</a>        band.live_objects += <span class="number">1</span>;
+<a href=#52 id=52 data-nosnippet>52</a>        band.sampled_bytes = band.sampled_bytes.checked_add(lifetime.size <span class="kw">as </span>u128)
+<a href=#53 id=53 data-nosnippet>53</a>            .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, <span class="string">"age sampled byte overflow"</span>))<span class="question-mark">?</span>;
+<a href=#54 id=54 data-nosnippet>54</a>        <span class="kw">let </span>estimated = lifetime.weighted_bytes()<span class="question-mark">?</span>;
+<a href=#55 id=55 data-nosnippet>55</a>        band.estimated_bytes = band.estimated_bytes.checked_add(estimated)<span class="question-mark">?</span>;
+<a href=#56 id=56 data-nosnippet>56</a>        total_objects += <span class="number">1</span>;
+<a href=#57 id=57 data-nosnippet>57</a>        total_sampled_bytes = total_sampled_bytes.checked_add(lifetime.size <span class="kw">as </span>u128)
+<a href=#58 id=58 data-nosnippet>58</a>            .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, <span class="string">"age total byte overflow"</span>))<span class="question-mark">?</span>;
+<a href=#59 id=59 data-nosnippet>59</a>        total_estimated_bytes = total_estimated_bytes.checked_add(estimated)<span class="question-mark">?</span>;
+<a href=#60 id=60 data-nosnippet>60</a>    }
+<a href=#61 id=61 data-nosnippet>61</a>    <span class="prelude-val">Ok</span>(AgeDistribution { cutoff, bands, total_objects, total_sampled_bytes, total_estimated_bytes })
+<a href=#62 id=62 data-nosnippet>62</a>}
+<a href=#63 id=63 data-nosnippet>63</a>
+<a href=#64 id=64 data-nosnippet>64</a><span class="attr">#[cfg(test)]
+<a href=#65 id=65 data-nosnippet>65</a></span><span class="kw">mod </span>tests {
+<a href=#66 id=66 data-nosnippet>66</a>    <span class="kw">use super</span>::<span class="kw-2">*</span>;
+<a href=#67 id=67 data-nosnippet>67</a>    <span class="kw">use </span><span class="kw">crate</span>::ingest::{order_events, parse_str, ReorderConfig};
+<a href=#68 id=68 data-nosnippet>68</a>    <span class="kw">use </span><span class="kw">crate</span>::lifecycle::{replay, ReplayConfig};
+<a href=#69 id=69 data-nosnippet>69</a>
+<a href=#70 id=70 data-nosnippet>70</a>    <span class="attr">#[test]
+<a href=#71 id=71 data-nosnippet>71</a>    </span><span class="kw">fn </span>buckets_are_half_open_and_conserve_bytes() {
+<a href=#72 id=72 data-nosnippet>72</a>        <span class="kw">let </span>parsed = parse_str(<span class="string">"v2|ALLOC|1|1|10|1|4|1|1|a\nv2|ALLOC|1|1|19|2|7|1|1|b"</span>).unwrap();
+<a href=#73 id=73 data-nosnippet>73</a>        <span class="kw">let </span>ordered = order_events(parsed.events, ReorderConfig::default());
+<a href=#74 id=74 data-nosnippet>74</a>        <span class="kw">let </span>replayed = replay(<span class="kw-2">&amp;</span>ordered.events, ReplayConfig::default());
+<a href=#75 id=75 data-nosnippet>75</a>        <span class="kw">let </span>value = age_distribution(<span class="kw-2">&amp;</span>replayed.index, <span class="number">20</span>, <span class="kw-2">&amp;</span>[<span class="number">0</span>, <span class="number">5</span>, <span class="number">10</span>]).unwrap();
+<a href=#76 id=76 data-nosnippet>76</a>        <span class="macro">assert_eq!</span>(value.bands[<span class="number">0</span>].sampled_bytes, <span class="number">7</span>);
+<a href=#77 id=77 data-nosnippet>77</a>        <span class="macro">assert_eq!</span>(value.bands[<span class="number">2</span>].sampled_bytes, <span class="number">4</span>);
+<a href=#78 id=78 data-nosnippet>78</a>        <span class="macro">assert_eq!</span>(value.total_sampled_bytes, <span class="number">11</span>);
+<a href=#79 id=79 data-nosnippet>79</a>    }
+<a href=#80 id=80 data-nosnippet>80</a>}</code></pre></div></section></main></body></html>

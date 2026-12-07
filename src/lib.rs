@@ -4,6 +4,7 @@
 
 pub mod aggregate;
 pub mod diff;
+pub mod epoch;
 pub mod ingest;
 pub mod lifecycle;
 pub mod model;
@@ -57,4 +58,3 @@ impl From<std::io::Error> for ProfError {
 }
 
 pub type Result<T> = std::result::Result<T, ProfError>;
-

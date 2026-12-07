@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"fn":["diff_contributions","fold_contributions"],"struct":["ContributionItem","EpochContribution","EpochDeclaration","EpochDelta","EpochRegistry"]};

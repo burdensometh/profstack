@@ -1,0 +1,1 @@
+window.SIDEBAR_ITEMS = {"enum":["ErrorKind"],"mod":["aggregate","diff","epoch","ingest","lifecycle","model","reference","report"],"struct":["ProfError"],"type":["Result"]};

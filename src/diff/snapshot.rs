@@ -1,6 +1,6 @@
 use crate::aggregate::{aggregate_live, RetentionSummary};
 use crate::lifecycle::LifecycleIndex;
-use crate::model::{Fraction, ObjectId, StackTrace};
+use crate::model::{EpochId, Fraction, ObjectId, StackTrace};
 use crate::Result;
 use std::collections::BTreeMap;
 
@@ -10,6 +10,7 @@ pub struct SnapshotObject {
     pub size: u64,
     pub estimated_bytes: Fraction,
     pub stack: StackTrace,
+    pub epoch: EpochId,
     pub allocation_timestamp: u64,
 }
 
@@ -29,6 +30,7 @@ pub fn capture_snapshot(index: &LifecycleIndex, cutoff: u64) -> Result<HeapSnaps
             size: lifetime.size,
             estimated_bytes: lifetime.weighted_bytes()?,
             stack: lifetime.stack.clone(),
+            epoch: lifetime.epoch,
             allocation_timestamp: lifetime.allocation.timestamp,
         });
     }
