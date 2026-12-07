@@ -3,12 +3,27 @@
 //! lifecycle or aggregation code, which makes their comparisons meaningful.
 
 pub mod aggregate;
+pub mod checkpoint;
 pub mod diff;
 pub mod ingest;
 pub mod lifecycle;
 pub mod model;
 pub mod reference;
 pub mod report;
+
+/// Alias module for the recoverable-checkpoint subsystem (same API as
+/// [`checkpoint`]).
+pub mod recovery {
+    pub use crate::checkpoint::*;
+}
+
+/// Convenience re-exports of the checkpoint API at the crate root.
+pub use checkpoint::{
+    load_checkpoint, replay_chunks, replay_chunked, replay_with_checkpoint, resume_replay,
+    save_checkpoint, Chunk, ChunkApply, ChunkCommit, ChunkOptions, ChunkReplayer, ChunkedReplayer,
+    Checkpoint, CheckpointError, CheckpointStore, CommitPosition, CommitReport, ExactAggregates,
+    TraceFingerprint, DEFAULT_CHUNK_SIZE,
+};
 
 use std::fmt;
 

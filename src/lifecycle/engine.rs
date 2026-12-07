@@ -11,10 +11,15 @@ pub struct ReplayConfig {
 }
 
 impl Default for ReplayConfig {
-    fn default() -> Self { Self { cutoff: None, keep_future_events: false } }
+    fn default() -> Self {
+        Self {
+            cutoff: None,
+            keep_future_events: false,
+        }
+    }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayStats {
     pub allocations: usize,
     pub frees: usize,
@@ -24,7 +29,7 @@ pub struct ReplayStats {
     pub process_counts: BTreeMap<u32, usize>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ReplayResult {
     pub index: LifecycleIndex,
     pub anomalies: Vec<Anomaly>,
@@ -32,35 +37,49 @@ pub struct ReplayResult {
     pub stats: ReplayStats,
 }
 
-pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
-    let mut result = ReplayResult::default();
-    for event in events {
+impl ReplayResult {
+    /// Apply exactly one ordered event to this replay state.
+    ///
+    /// Both the one-shot [`replay`] driver and the resumable chunked driver in
+    /// [`crate::checkpoint`] route every event through this single function, so
+    /// chunk boundaries and checkpoint restoration cannot diverge from a
+    /// straight-line replay.
+    pub fn apply_event(&mut self, event: &TraceEvent, config: ReplayConfig) {
         if let Some(cutoff) = config.cutoff {
             if event.timestamp() > cutoff {
-                result.stats.future_events += 1;
-                if !config.keep_future_events { continue; }
+                self.stats.future_events += 1;
+                if !config.keep_future_events {
+                    return;
+                }
             }
         }
-        *result.stats.process_counts.entry(event.pid()).or_default() += 1;
+        *self.stats.process_counts.entry(event.pid()).or_default() += 1;
         match &event.kind {
             EventKind::Allocate(allocation) => {
-                result.stats.allocations += 1;
-                let history = result.index.history_mut(allocation.pid, allocation.address);
+                self.stats.allocations += 1;
+                let history = self.index.history_mut(allocation.pid, allocation.address);
                 if let Some(previous) = history.live_mut() {
                     previous.release = Some(event.order);
                     previous.release_tid = Some(allocation.tid);
                     previous.closure = ClosureReason::Overwritten;
-                    result.anomalies.push(Anomaly {
+                    self.anomalies.push(Anomaly {
                         kind: AnomalyKind::OverwrittenAllocation,
                         order: event.order,
                         pid: allocation.pid,
                         tid: allocation.tid,
                         address: Some(allocation.address),
-                        detail: format!("allocation replaced live object {} before a free", previous.id),
+                        detail: format!(
+                            "allocation replaced live object {} before a free",
+                            previous.id
+                        ),
                     });
                 }
                 let generation = history.next_generation();
-                let id = ObjectId { pid: allocation.pid, address: allocation.address, generation };
+                let id = ObjectId {
+                    pid: allocation.pid,
+                    address: allocation.address,
+                    generation,
+                };
                 history.generations.push(ObjectLifetime {
                     id,
                     allocation: event.order,
@@ -73,7 +92,7 @@ pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
                     closure: ClosureReason::Live,
                 });
                 if allocation.stack.is_unknown() {
-                    result.anomalies.push(Anomaly {
+                    self.anomalies.push(Anomaly {
                         kind: AnomalyKind::MissingStack,
                         order: event.order,
                         pid: allocation.pid,
@@ -84,40 +103,50 @@ pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
                 }
             }
             EventKind::Free(free) => {
-                result.stats.frees += 1;
-                match result.index.history_mut(free.pid, free.address).live_mut() {
+                self.stats.frees += 1;
+                match self.index.history_mut(free.pid, free.address).live_mut() {
                     Some(lifetime) => {
                         lifetime.release = Some(event.order);
                         lifetime.release_tid = Some(free.tid);
                         lifetime.closure = ClosureReason::Freed;
                         if lifetime.allocation_tid != free.tid {
-                            result.anomalies.push(Anomaly {
+                            self.anomalies.push(Anomaly {
                                 kind: AnomalyKind::CrossThreadFree,
                                 order: event.order,
                                 pid: free.pid,
                                 tid: free.tid,
                                 address: Some(free.address),
-                                detail: format!("object {} allocated on tid {} and freed on tid {}", lifetime.id, lifetime.allocation_tid, free.tid),
+                                detail: format!(
+                                    "object {} allocated on tid {} and freed on tid {}",
+                                    lifetime.id, lifetime.allocation_tid, free.tid
+                                ),
                             });
                         }
                     }
-                    None => result.anomalies.push(Anomaly {
+                    None => self.anomalies.push(Anomaly {
                         kind: AnomalyKind::UnknownFree,
                         order: event.order,
                         pid: free.pid,
                         tid: free.tid,
                         address: Some(free.address),
-                        detail: "free has no live allocation in the same process address space".to_owned(),
+                        detail: "free has no live allocation in the same process address space"
+                            .to_owned(),
                     }),
                 }
             }
             EventKind::Snapshot { pid, label, .. } => {
-                result.stats.snapshots += 1;
-                result.snapshots.push((event.timestamp(), *pid, label.clone()));
+                self.stats.snapshots += 1;
+                self.snapshots
+                    .push((event.timestamp(), *pid, label.clone()));
             }
-            EventKind::Gap { pid, tid, lost, reason } => {
-                result.stats.gaps += 1;
-                result.anomalies.push(Anomaly {
+            EventKind::Gap {
+                pid,
+                tid,
+                lost,
+                reason,
+            } => {
+                self.stats.gaps += 1;
+                self.anomalies.push(Anomaly {
                     kind: AnomalyKind::ObservationGap,
                     order: event.order,
                     pid: *pid,
@@ -127,6 +156,13 @@ pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
                 });
             }
         }
+    }
+}
+
+pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
+    let mut result = ReplayResult::default();
+    for event in events {
+        result.apply_event(event, config);
     }
     result
 }
@@ -144,9 +180,22 @@ mod tests {
 
     #[test]
     fn same_address_isolated_by_process() {
-        let value = run("v2|ALLOC|1|1|1|0x10|8|1|1|a\nv2|ALLOC|2|2|2|0x10|9|1|1|b\nv2|FREE|1|3|3|0x10");
-        assert!(!value.index.history(1, 0x10).unwrap().latest().unwrap().is_live_at(4));
-        assert!(value.index.history(2, 0x10).unwrap().latest().unwrap().is_live_at(4));
+        let value =
+            run("v2|ALLOC|1|1|1|0x10|8|1|1|a\nv2|ALLOC|2|2|2|0x10|9|1|1|b\nv2|FREE|1|3|3|0x10");
+        assert!(!value
+            .index
+            .history(1, 0x10)
+            .unwrap()
+            .latest()
+            .unwrap()
+            .is_live_at(4));
+        assert!(value
+            .index
+            .history(2, 0x10)
+            .unwrap()
+            .latest()
+            .unwrap()
+            .is_live_at(4));
     }
 
     #[test]

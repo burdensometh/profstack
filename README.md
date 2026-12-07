@@ -24,6 +24,54 @@ cargo run -- audit samples/v2-interleaved.trace --every-event
 
 `replay` and `reference` are independent implementations: the former builds the production lifecycle index, while the latter uses a flat live map and separate weight arithmetic. Matching summaries provide a useful correctness check without sharing the main algorithm.
 
+## Recoverable checkpoints for chunked replay
+
+A long trace can be replayed in fixed-size chunks with a durable commit point after every chunk. Each checkpoint is one atomically written, CRC-32-framed record that binds three things together:
+
+1. **Consumed event position** — the cursor into the stable-sorted event slice, the last event `(timestamp, sequence)`, the chunk boundary, and a 64-bit fingerprint of the whole ordered stream (a checkpoint from another trace or chunk size is refused).
+2. **Address-generation state** — the complete `LifecycleIndex`: every process/address history and every generation with its allocation order, size, exact sampling probability, stack, release order/tid and closure reason, plus the anomaly vector, snapshot markers and replay stats.
+3. **Exact aggregate values** — integer sampled-byte sum and the normalized rational estimated-byte sum (`size * denominator / numerator`) over all consumed allocations. On load the aggregates are recomputed from the restored generation state and compared, so the three bindings cannot disagree.
+
+The file is written to a unique temporary name in the same directory, fsynced, and renamed over the checkpoint path (atomic on POSIX); the header carries the body length and a CRC-32. A truncated or half-written file fails length/checksum/decoding validation and is never restored (`CheckpointError`); `resume` discards such a checkpoint with a warning and restarts from zero.
+
+Chunk submission is cursor-gated and idempotent: an already committed chunk id is reported as `AlreadyCommitted` and its events are not applied again, so retrying a chunk can never create a second allocation or free. Resuming from the last durable cursor and replaying the remaining chunks yields a `ReplayResult` equal to a single one-shot `replay`; consequently endpoint snapshots, diffs and anomaly output are byte-for-byte the same.
+
+Library entry points (`profstack::checkpoint`):
+
+```rust
+use profstack::checkpoint::{replay_chunks, ChunkReplayer, ChunkOptions, CheckpointStore};
+use profstack::lifecycle::ReplayConfig;
+
+// One call: resume if `ckpt.bin` exists and is valid, otherwise start fresh.
+let state = replay_chunks(&ordered.events, 256, "ckpt.bin")?;
+
+// Stepwise driver for explicit interruption/retry control:
+let mut driver = ChunkReplayer::open(&ordered.events, ChunkOptions::default(), "ckpt.bin")?;
+while let Some(chunk) = driver.next_chunk() {
+    driver.commit_chunk(chunk.id)?; // idempotent for repeated ids
+}
+let state = driver.into_result();
+```
+
+CLI:
+
+```bash
+# Chunked replay with checkpoints; stdout is identical to plain `replay`.
+cargo run -- replay samples/v2-interleaved.trace --at 220 \
+    --checkpoint /tmp/profstack.ckpt --chunk-size 64
+
+# Interrupt after a bounded number of new chunks (deterministic pause point):
+cargo run -- resume samples/v2-interleaved.trace /tmp/profstack.ckpt \
+    --chunk-size 64 --max-chunks 10
+
+# Continue to the endpoint (prints the normal replay report on stdout):
+cargo run -- resume samples/v2-interleaved.trace /tmp/profstack.ckpt \
+    --chunk-size 64 --at 220 --top 10
+
+# Validate and inspect a checkpoint (exit 2 on a half-written/corrupt file):
+cargo run -- checkpoint-inspect /tmp/profstack.ckpt
+```
+
 ## Protocol
 
 Fields are separated by `|`; stacks use `;` between frames. Timestamps are unsigned nanoseconds and addresses may be decimal or hexadecimal.

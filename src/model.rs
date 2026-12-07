@@ -163,6 +163,10 @@ impl Fraction {
     pub fn is_zero(self) -> bool { self.numerator == 0 }
 }
 
+impl Default for Fraction {
+    fn default() -> Self { Self::ZERO }
+}
+
 impl Ord for Fraction {
     fn cmp(&self, other: &Self) -> Ordering {
         compare_ratios(self.numerator, self.denominator, other.numerator, other.denominator)
@@ -306,7 +310,7 @@ impl ObjectLifetime {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClosureReason { Live, Freed, Overwritten }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnomalyKind {
     UnknownFree,
     OverwrittenAllocation,

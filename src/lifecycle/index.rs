@@ -1,7 +1,7 @@
 use crate::model::{Address, ObjectId, ObjectLifetime, ProcessId};
 use std::collections::BTreeMap;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AddressHistory {
     pub generations: Vec<ObjectLifetime>,
 }
@@ -14,7 +14,7 @@ impl AddressHistory {
     pub fn live_mut(&mut self) -> Option<&mut ObjectLifetime> { self.generations.iter_mut().rev().find(|value| value.release.is_none()) }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LifecycleIndex {
     by_address: BTreeMap<(ProcessId, Address), AddressHistory>,
 }
