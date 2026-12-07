@@ -14,6 +14,7 @@ cargo build --release
 ```bash
 cargo run -- replay samples/v2-interleaved.trace --at 220 --top 10
 cargo run -- diff samples/v2-interleaved.trace 120 220
+cargo run -- gaps samples/v2-interleaved.trace
 cargo run -- stack-diff samples/v2-interleaved.trace 120 220
 cargo run -- timeline samples/v2-interleaved.trace
 cargo run -- explain samples/v2-interleaved.trace 100 0x1000
@@ -23,6 +24,19 @@ cargo run -- audit samples/v2-interleaved.trace --every-event
 ```
 
 `replay` and `reference` are independent implementations: the former builds the production lifecycle index, while the latter uses a flat live map and separate weight arithmetic. Matching summaries provide a useful correctness check without sharing the main algorithm.
+
+## Collection gaps and credible ranges
+
+A `GAP` record only states that `lost` events were not collected; the contents of those events are unknown. ProfStack therefore never turns the lost count into a point estimate. The `gaps` command (and the `GAP_REPORT` section appended to `replay` when a cutoff covers a gap) reconciles each gap against the known allocations and frees on both sides and reports:
+
+- `objects=[lo,hi]` — a provable closed interval for the true live-object count at the cutoff. The exact count `K` from observed events is the baseline; each unattributable residual lost event can move the count by at most one, so a process with `R` residual events gets `[max(0, K-R), K+R]` (intervals are summed across processes).
+- `GAP ... at_gap=[lo,hi]` — the range immediately after the lost block, using the known state just before the marker.
+- `GAP_ANCHOR` lines — evidence that attributes part of the lost budget. A known free at an address with no known allocation at or before it is a *missing-allocation anchor*: its object must have been created by a lost allocation and is released by that known free, so the forced event contributes zero net objects at the cutoff.
+- `GAP_RESIDUAL ... events=R` — the unattributable residual lost events, listed separately. If the evidence forces more lost allocations than the marker reports, attribution is rejected (`inconsistent=true`, `GAP_NOTE`) and the full reported budget is carried as residual instead of guessing.
+
+Events after a gap are replayed and stacked exactly as usual; gap accounting only adds the uncertainty envelope and never removes or rewrites observed objects. Unknown sizes and sampling weights of lost allocations cannot be bounded from the protocol, so byte totals stay exact for observed objects and are not fabricated for the gap.
+
+`diff` keeps the exact observed-event `DIFF`/`OBJECT` report and appends an `INTERVAL_DIFF` section that propagates the two endpoint ranges through interval subtraction (`[after.lo-before.hi, after.hi-before.lo]`), plus per-process `INTERVAL_PROCESS` lines. `net_change` is a definite integer only when the delta interval is a singleton (`exact=true`); otherwise it is `indeterminate` and the bracketed range is the answer. A gap lying outside the `[from,to]` window leaves that endpoint exact.
 
 ## Protocol
 

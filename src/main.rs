@@ -1,9 +1,13 @@
 use profstack::aggregate::aggregate_live;
 use profstack::diff::{capture_snapshot, diff_snapshots, diff_stacks};
+use profstack::gap::{cutoff_bounds, interval_diff};
 use profstack::ingest::{canonical_line, legacy_sample, order_events, parse_address, parse_reader, validate_trace, ReorderConfig};
 use profstack::lifecycle::{build_timeline, replay, ReplayConfig};
 use profstack::reference::{audit_trace, generate_workload, reference_at, WorkloadConfig};
-use profstack::report::{explain_address, render_diff, render_explanation, render_retention, render_validation};
+use profstack::report::{
+    explain_address, render_diff, render_explanation, render_gap_report, render_interval_diff,
+    render_retention, render_validation,
+};
 use profstack::{ErrorKind, ProfError, Result};
 use std::env;
 use std::fs::File;
@@ -23,6 +27,7 @@ fn run(args: Vec<String>) -> Result<()> {
     match command {
         "replay" => command_replay(&args[1..]),
         "diff" => command_diff(&args[1..]),
+        "gaps" | "gap" | "gap-report" | "gap-bounds" => command_gaps(&args[1..]),
         "explain" => command_explain(&args[1..]),
         "validate" => command_validate(&args[1..]),
         "canonicalize" => command_canonicalize(&args[1..]),
@@ -53,6 +58,21 @@ fn command_replay(args: &[String]) -> Result<()> {
             anomaly.address.map(|value| format!("0x{value:x}")).unwrap_or_else(|| "-".to_owned()),
             anomaly.detail.replace(' ', "\\s"));
     }
+    let bounds = cutoff_bounds(&ordered, &state.index, &state.anomalies, cutoff)?;
+    if !bounds.accounts.is_empty() {
+        print!("{}", render_gap_report(&bounds));
+    }
+    Ok(())
+}
+
+fn command_gaps(args: &[String]) -> Result<()> {
+    let path = required(args, 0, "trace path")?;
+    let cutoff = option_u64(args, "--at")?.unwrap_or(u64::MAX);
+    let window = option_u64(args, "--window")?.unwrap_or(0);
+    let (ordered, _) = load(path, window)?;
+    let state = replay(&ordered, ReplayConfig::default());
+    let bounds = cutoff_bounds(&ordered, &state.index, &state.anomalies, cutoff)?;
+    print!("{}", render_gap_report(&bounds));
     Ok(())
 }
 
@@ -66,6 +86,8 @@ fn command_diff(args: &[String]) -> Result<()> {
     let before = capture_snapshot(&state.index, from)?;
     let after = capture_snapshot(&state.index, to)?;
     print!("{}", render_diff(&diff_snapshots(&before, &after)?));
+    let interval = interval_diff(&ordered, &state.index, &state.anomalies, from, to)?;
+    print!("{}", render_interval_diff(&interval));
     Ok(())
 }
 
@@ -234,5 +256,5 @@ fn parse_u64(value: &str, label: &str) -> Result<u64> { value.parse().map_err(|_
 fn parse_u32(value: &str, label: &str) -> Result<u32> { value.parse().map_err(|_| ProfError::new(ErrorKind::Query, format!("invalid {label}"))) }
 
 fn print_help() {
-    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]");
+    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  gaps TRACE [--at NS] [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]\n\nGap accounting: GAP records report lost event counts; `gaps` and the\nINTERVAL_DIFF section of `diff` propagate provable retained-count ranges\n[lo,hi] and list unattributable residual events separately. A net change is\nprinted as a definite value only when both endpoint ranges are singletons.");
 }

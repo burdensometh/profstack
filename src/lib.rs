@@ -4,6 +4,7 @@
 
 pub mod aggregate;
 pub mod diff;
+pub mod gap;
 pub mod ingest;
 pub mod lifecycle;
 pub mod model;

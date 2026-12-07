@@ -1,5 +1,5 @@
 use super::HeapSnapshot;
-use crate::model::{Address, Fraction, ObjectId, ProcessId, SignedFraction, StackTrace};
+use crate::model::{Address, ObjectId, ProcessId, SignedFraction, StackTrace};
 use crate::{ErrorKind, ProfError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
