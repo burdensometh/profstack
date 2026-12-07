@@ -18,8 +18,8 @@ fn unknown_free_does_not_close_another_process() {
         "v2|ALLOC|2|21|10|0x10|8|1|1|p2\n\
          v2|FREE|1|11|11|0x10\n",
     );
-    assert!(state.index.history(2, 0x10).unwrap().live().is_some());
-    assert_eq!(state.index.history(1, 0x10).unwrap().generations.len(), 0);
+    assert!(state.index.history(profstack::model::ProcessIdentity::legacy(2), 0x10).unwrap().live().is_some());
+    assert_eq!(state.index.history(profstack::model::ProcessIdentity::legacy(1), 0x10).unwrap().generations.len(), 0);
 }
 
 #[test]
@@ -29,7 +29,7 @@ fn overwrite_and_later_free_close_only_the_new_generation() {
          v2|ALLOC|1|2|20|0x10|9|1|1|new\n\
          v2|FREE|1|3|30|0x10\n",
     );
-    let history = state.index.history(1, 0x10).unwrap();
+    let history = state.index.history(profstack::model::ProcessIdentity::legacy(1), 0x10).unwrap();
     assert_eq!(history.generations.len(), 2);
     assert_eq!(history.generations[0].release.unwrap().timestamp, 20);
     assert_eq!(history.generations[1].release.unwrap().timestamp, 30);

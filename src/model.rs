@@ -7,6 +7,43 @@ pub type Timestamp = u64;
 pub type ProcessId = u32;
 pub type ThreadId = u32;
 pub type Address = u64;
+pub type ProcessEpochValue = u64;
+
+/// Identifies one incarnation (generation) of a process id.
+///
+/// The operating system may recycle a pid after a restart, so a pid alone does
+/// not identify an address space. A trace that spans a restart records an
+/// explicit epoch on every v3 event. Events from legacy v1/v2 traces carry
+/// [`ProcessEpoch::Unspecified`] instead, which keeps their historical replay
+/// semantics: all such events share one implicit address space per pid.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum ProcessEpoch {
+    #[default]
+    Unspecified,
+    Specified(ProcessEpochValue),
+}
+
+impl ProcessEpoch {
+    pub const fn explicit(value: ProcessEpochValue) -> Self { Self::Specified(value) }
+
+    pub const fn is_specified(self) -> bool { matches!(self, Self::Specified(_)) }
+
+    pub const fn value(self) -> Option<ProcessEpochValue> {
+        match self {
+            Self::Unspecified => None,
+            Self::Specified(value) => Some(value),
+        }
+    }
+}
+
+impl fmt::Display for ProcessEpoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unspecified => f.write_str("-"),
+            Self::Specified(value) => write!(f, "{value}"),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EventOrder {
@@ -200,9 +237,30 @@ impl fmt::Display for SignedFraction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProcessIdentity {
+    pub pid: ProcessId,
+    pub epoch: ProcessEpoch,
+}
+
+impl ProcessIdentity {
+    pub const fn new(pid: ProcessId, epoch: ProcessEpoch) -> Self { Self { pid, epoch } }
+
+    pub const fn legacy(pid: ProcessId) -> Self { Self { pid, epoch: ProcessEpoch::Unspecified } }
+}
+
+impl fmt::Display for ProcessIdentity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.epoch {
+            ProcessEpoch::Unspecified => write!(f, "{}", self.pid),
+            ProcessEpoch::Specified(value) => write!(f, "{}@{}", self.pid, value),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllocationEvent {
-    pub pid: ProcessId,
+    pub process: ProcessIdentity,
     pub tid: ThreadId,
     pub address: Address,
     pub size: u64,
@@ -212,7 +270,7 @@ pub struct AllocationEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FreeEvent {
-    pub pid: ProcessId,
+    pub process: ProcessIdentity,
     pub tid: ThreadId,
     pub address: Address,
 }
@@ -221,16 +279,19 @@ pub struct FreeEvent {
 pub enum EventKind {
     Allocate(AllocationEvent),
     Free(FreeEvent),
-    Snapshot { pid: ProcessId, tid: ThreadId, label: String },
-    Gap { pid: ProcessId, tid: ThreadId, lost: u64, reason: String },
+    Snapshot { process: ProcessIdentity, tid: ThreadId, label: String },
+    Gap { process: ProcessIdentity, tid: ThreadId, lost: u64, reason: String },
 }
 
 impl EventKind {
     pub fn pid(&self) -> ProcessId {
+        self.process().pid
+    }
+    pub fn process(&self) -> ProcessIdentity {
         match self {
-            Self::Allocate(event) => event.pid,
-            Self::Free(event) => event.pid,
-            Self::Snapshot { pid, .. } | Self::Gap { pid, .. } => *pid,
+            Self::Allocate(event) => event.process,
+            Self::Free(event) => event.process,
+            Self::Snapshot { process, .. } | Self::Gap { process, .. } => *process,
         }
     }
     pub fn tid(&self) -> ThreadId {
@@ -261,21 +322,45 @@ pub struct TraceEvent {
 impl TraceEvent {
     pub fn timestamp(&self) -> Timestamp { self.order.timestamp }
     pub fn pid(&self) -> ProcessId { self.kind.pid() }
+    pub fn process(&self) -> ProcessIdentity { self.kind.process() }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProtocolVersion { V1, V2 }
+pub enum ProtocolVersion { V1, V2, V3 }
 
+impl ProtocolVersion {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::V1 => "v1",
+            Self::V2 => "v2",
+            Self::V3 => "v3",
+        }
+    }
+}
+
+/// An address is only meaningful together with the process incarnation that
+/// owns it. Reusing the same address after a restart opens a fresh history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId {
-    pub pid: ProcessId,
+    pub process: ProcessIdentity,
     pub address: Address,
     pub generation: u64,
 }
 
+impl ObjectId {
+    /// Legacy traces never distinguish incarnations; their address spaces are
+    /// keyed by pid alone so existing results are unchanged.
+    pub const fn address_space(&self) -> (ProcessId, ProcessEpoch, Address) {
+        (self.process.pid, self.process.epoch, self.address)
+    }
+}
+
 impl fmt::Display for ObjectId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}:0x{:x}:{}", self.pid, self.address, self.generation)
+        match self.process.epoch {
+            ProcessEpoch::Unspecified => write!(f, "{}:0x{:x}:{}", self.process.pid, self.address, self.generation),
+            ProcessEpoch::Specified(value) => write!(f, "{}@{}:0x{:x}:{}", self.process.pid, value, self.address, self.generation),
+        }
     }
 }
 
@@ -304,7 +389,7 @@ impl ObjectLifetime {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClosureReason { Live, Freed, Overwritten }
+pub enum ClosureReason { Live, Freed, Overwritten, Restarted }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnomalyKind {
@@ -333,10 +418,14 @@ impl fmt::Display for AnomalyKind {
 pub struct Anomaly {
     pub kind: AnomalyKind,
     pub order: EventOrder,
-    pub pid: ProcessId,
+    pub process: ProcessIdentity,
     pub tid: ThreadId,
     pub address: Option<Address>,
     pub detail: String,
+}
+
+impl Anomaly {
+    pub fn pid(&self) -> ProcessId { self.process.pid }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -402,7 +491,7 @@ mod tests {
     #[test]
     fn release_is_exclusive_at_timestamp() {
         let lifetime = ObjectLifetime {
-            id: ObjectId { pid: 1, address: 8, generation: 1 },
+            id: ObjectId { process: ProcessIdentity::legacy(1), address: 8, generation: 1 },
             allocation: EventOrder::new(10, 0), allocation_tid: 1, size: 4,
             probability: SamplingProbability::always(), stack: StackTrace::unknown(),
             release: Some(EventOrder::new(20, 1)), release_tid: Some(2), closure: ClosureReason::Freed,

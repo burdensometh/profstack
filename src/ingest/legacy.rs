@@ -8,13 +8,21 @@ pub fn serialize_v1(event: &TraceEvent) -> Result<String> {
             if alloc.probability.numerator() != 1 {
                 return Err(ProfError::new(ErrorKind::InvalidEvent, "v1 can only express 1/N sampling"));
             }
+            if alloc.process.epoch.is_specified() {
+                return Err(ProfError::new(ErrorKind::InvalidEvent, "v1 cannot express a process epoch"));
+            }
             Ok(format!(
                 "v1|A|{}|{}|{}|0x{:x}|{}|{}|{}",
-                alloc.pid, alloc.tid, ts, alloc.address, alloc.size,
+                alloc.process.pid, alloc.tid, ts, alloc.address, alloc.size,
                 alloc.probability.denominator(), alloc.stack.folded()
             ))
         }
-        EventKind::Free(free) => Ok(format!("v1|F|{}|{}|{}|0x{:x}", free.pid, free.tid, ts, free.address)),
+        EventKind::Free(free) => {
+            if free.process.epoch.is_specified() {
+                return Err(ProfError::new(ErrorKind::InvalidEvent, "v1 cannot express a process epoch"));
+            }
+            Ok(format!("v1|F|{}|{}|{}|0x{:x}", free.process.pid, free.tid, ts, free.address))
+        }
         EventKind::Snapshot { .. } | EventKind::Gap { .. } => {
             Err(ProfError::new(ErrorKind::InvalidEvent, "v1 does not support snapshots or gaps"))
         }

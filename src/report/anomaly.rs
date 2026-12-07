@@ -30,7 +30,7 @@ pub fn anomaly_summary(anomalies: &[Anomaly], per_group_limit: usize) -> Anomaly
     let mut truncated_addresses = 0usize;
     let mut truncated_details = 0usize;
     for anomaly in anomalies {
-        let key = AnomalyGroupKey { kind: anomaly.kind.to_string(), pid: anomaly.pid };
+        let key = AnomalyGroupKey { kind: anomaly.kind.to_string(), pid: anomaly.process.pid };
         let group = groups.entry(key.clone()).or_insert_with(|| AnomalyGroup {
             key,
             count: 0,
@@ -66,7 +66,7 @@ mod tests {
     fn groups_by_kind_and_process_with_bounds() {
         let anomalies: Vec<_> = (0..3).map(|index| Anomaly {
             kind: AnomalyKind::UnknownFree,
-            order: EventOrder::new(index, index), pid: 1, tid: 2,
+            order: EventOrder::new(index, index), process: crate::model::ProcessIdentity::legacy(1), tid: 2,
             address: Some(10 + index), detail: format!("detail-{index}"),
         }).collect();
         let value = anomaly_summary(&anomalies, 2);

@@ -23,7 +23,7 @@ pub fn order_events(mut events: Vec<TraceEvent>, config: ReorderConfig) -> Order
             anomalies.push(Anomaly {
                 kind: AnomalyKind::LateEvent,
                 order: event.order,
-                pid: event.pid(),
+                process: event.process(),
                 tid: event.kind.tid(),
                 address: match &event.kind {
                     crate::model::EventKind::Allocate(value) => Some(value.address),

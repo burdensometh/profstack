@@ -48,8 +48,9 @@ fn command_replay(args: &[String]) -> Result<()> {
     let retention = aggregate_live(&state.index, cutoff)?;
     print!("{}", render_retention(&retention, state.anomalies.len() + reorder_anomalies, top));
     for anomaly in state.anomalies.iter().take(50) {
-        println!("ANOMALY kind={} pid={} tid={} timestamp={} address={} detail={}", anomaly.kind,
-            anomaly.pid, anomaly.tid, anomaly.order.timestamp,
+        let epoch = if anomaly.process.epoch.is_specified() { format!(" epoch={}", anomaly.process.epoch) } else { String::new() };
+        println!("ANOMALY kind={} pid={}{} tid={} timestamp={} address={} detail={}", anomaly.kind,
+            anomaly.process.pid, epoch, anomaly.tid, anomaly.order.timestamp,
             anomaly.address.map(|value| format!("0x{value:x}")).unwrap_or_else(|| "-".to_owned()),
             anomaly.detail.replace(' ', "\\s"));
     }
@@ -73,9 +74,10 @@ fn command_explain(args: &[String]) -> Result<()> {
     let path = required(args, 0, "trace path")?;
     let pid = parse_u32(required(args, 1, "pid")?, "pid")?;
     let address = parse_address(required(args, 2, "address")?)?;
+    let epoch = option_u64(args, "--epoch")?.map(|value| profstack::model::ProcessEpoch::explicit(value));
     let (ordered, _) = load(path, 0)?;
     let state = replay(&ordered, ReplayConfig::default());
-    print!("{}", render_explanation(&explain_address(&state.index, pid, address)));
+    print!("{}", render_explanation(&explain_address(&state.index, pid, address, epoch)));
     Ok(())
 }
 
@@ -234,5 +236,5 @@ fn parse_u64(value: &str, label: &str) -> Result<u64> { value.parse().map_err(|_
 fn parse_u32(value: &str, label: &str) -> Result<u32> { value.parse().map_err(|_| ProfError::new(ErrorKind::Query, format!("invalid {label}"))) }
 
 fn print_help() {
-    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]");
+    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS [--epoch N]\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]");
 }

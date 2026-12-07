@@ -70,8 +70,8 @@ pub fn build_timeline(index: &LifecycleIndex) -> Result<Timeline> {
                 .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "timeline sampled bytes overflow"))?;
             let estimated = lifetime.weighted_bytes()?;
             estimated_bytes = estimated_bytes.checked_add(estimated)?;
-            let process = processes.entry(lifetime.id.pid).or_insert(ProcessPoint {
-                pid: lifetime.id.pid,
+            let process = processes.entry(lifetime.id.process.pid).or_insert(ProcessPoint {
+                pid: lifetime.id.process.pid,
                 live_objects: 0,
                 sampled_bytes: 0,
                 estimated_bytes: Fraction::ZERO,

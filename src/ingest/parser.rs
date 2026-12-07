@@ -1,6 +1,6 @@
 use crate::model::{
-    AllocationEvent, EventKind, EventOrder, FreeEvent, ProtocolVersion, SamplingProbability,
-    StackTrace, TraceEvent, TraceMetadata,
+    AllocationEvent, EventKind, EventOrder, FreeEvent, ProcessEpoch, ProcessIdentity,
+    ProtocolVersion, SamplingProbability, StackTrace, TraceEvent, TraceMetadata,
 };
 use crate::{ErrorKind, ProfError, Result};
 use super::parse_address;
@@ -33,8 +33,7 @@ pub fn parse_reader<R: BufRead>(reader: R) -> Result<ParsedTrace> {
         let event = parse_line(line, line_number, sequence)?;
         sequence = sequence.checked_add(1)
             .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "event sequence overflow"))?;
-        let key = match event.protocol { ProtocolVersion::V1 => "v1", ProtocolVersion::V2 => "v2" };
-        *metadata.protocol_counts.entry(key.to_owned()).or_default() += 1;
+        *metadata.protocol_counts.entry(event.protocol.label().to_owned()).or_default() += 1;
         metadata.accepted_events += 1;
         events.push(event);
     }
@@ -47,6 +46,7 @@ fn parse_line(line: &str, line_number: usize, sequence: u64) -> Result<TraceEven
     let result = match version {
         "v1" => parse_v1(&fields, line_number, sequence),
         "v2" => parse_v2(&fields, line_number, sequence),
+        "v3" => parse_v3(&fields, line_number, sequence),
         _ => Err(ProfError::new(ErrorKind::Parse, format!("unsupported protocol version {version:?}"))),
     };
     result.map_err(|error| if error.line.is_some() { error } else { error.at_line(line_number) })
@@ -65,7 +65,7 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
             Ok(TraceEvent {
                 order: EventOrder::new(timestamp, sequence),
                 kind: EventKind::Allocate(AllocationEvent {
-                    pid: number(fields, 2, "pid")?,
+                    process: ProcessIdentity::legacy(number(fields, 2, "pid")?),
                     tid: number(fields, 3, "tid")?,
                     address: parse_address(required(fields, 5, "address")?)?,
                     size: positive(fields, 6, "size")?,
@@ -81,7 +81,7 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
             Ok(TraceEvent {
                 order: EventOrder::new(number(fields, 4, "timestamp")?, sequence),
                 kind: EventKind::Free(FreeEvent {
-                    pid: number(fields, 2, "pid")?,
+                    process: ProcessIdentity::legacy(number(fields, 2, "pid")?),
                     tid: number(fields, 3, "tid")?,
                     address: parse_address(required(fields, 5, "address")?)?,
                 }),
@@ -94,7 +94,8 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
             Ok(TraceEvent {
                 order: EventOrder::new(number(fields, 4, "timestamp")?, sequence),
                 kind: EventKind::Snapshot {
-                    pid: number(fields, 2, "pid")?, tid: number(fields, 3, "tid")?,
+                    process: ProcessIdentity::legacy(number(fields, 2, "pid")?),
+                    tid: number(fields, 3, "tid")?,
                     label: required(fields, 5, "label")?.to_owned(),
                 },
                 source_line: line_number,
@@ -106,7 +107,8 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
             Ok(TraceEvent {
                 order: EventOrder::new(number(fields, 4, "timestamp")?, sequence),
                 kind: EventKind::Gap {
-                    pid: number(fields, 2, "pid")?, tid: number(fields, 3, "tid")?,
+                    process: ProcessIdentity::legacy(number(fields, 2, "pid")?),
+                    tid: number(fields, 3, "tid")?,
                     lost: positive(fields, 5, "lost event count")?,
                     reason: required(fields, 6, "gap reason")?.to_owned(),
                 },
@@ -118,6 +120,96 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
     }
 }
 
+/// v3 carries an explicit process epoch immediately after the pid:
+///
+/// ```text
+/// v3|ALLOC|pid|epoch|tid|timestamp|address|size|num|den|frame;frame
+/// v3|FREE|pid|epoch|tid|timestamp|address
+/// v3|SNAPSHOT|pid|epoch|tid|timestamp|label
+/// v3|GAP|pid|epoch|tid|timestamp|lost|reason
+/// ```
+///
+/// A literal `-` epoch means the producer did not specify one and the event
+/// falls back to the legacy single-address-space-per-pid interpretation.
+fn parse_v3(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceEvent> {
+    let op = required(fields, 1, "operation")?;
+    match op {
+        "ALLOC" => {
+            require_len(fields, 11, "v3 allocation")?;
+            let timestamp = number(fields, 5, "timestamp")?;
+            let probability = SamplingProbability::new(
+                number(fields, 8, "sampling numerator")?,
+                number(fields, 9, "sampling denominator")?,
+            )?;
+            Ok(TraceEvent {
+                order: EventOrder::new(timestamp, sequence),
+                kind: EventKind::Allocate(AllocationEvent {
+                    process: process_identity(fields)?,
+                    tid: number(fields, 4, "tid")?,
+                    address: parse_address(required(fields, 6, "address")?)?,
+                    size: positive(fields, 7, "size")?,
+                    probability,
+                    stack: StackTrace::parse(required(fields, 10, "stack")?),
+                }),
+                source_line: line_number,
+                protocol: ProtocolVersion::V3,
+            })
+        }
+        "FREE" => {
+            require_len(fields, 7, "v3 free")?;
+            Ok(TraceEvent {
+                order: EventOrder::new(number(fields, 5, "timestamp")?, sequence),
+                kind: EventKind::Free(FreeEvent {
+                    process: process_identity(fields)?,
+                    tid: number(fields, 4, "tid")?,
+                    address: parse_address(required(fields, 6, "address")?)?,
+                }),
+                source_line: line_number,
+                protocol: ProtocolVersion::V3,
+            })
+        }
+        "SNAPSHOT" => {
+            require_len(fields, 7, "v3 snapshot")?;
+            Ok(TraceEvent {
+                order: EventOrder::new(number(fields, 5, "timestamp")?, sequence),
+                kind: EventKind::Snapshot {
+                    process: process_identity(fields)?,
+                    tid: number(fields, 4, "tid")?,
+                    label: required(fields, 6, "label")?.to_owned(),
+                },
+                source_line: line_number,
+                protocol: ProtocolVersion::V3,
+            })
+        }
+        "GAP" => {
+            require_len(fields, 8, "v3 gap")?;
+            Ok(TraceEvent {
+                order: EventOrder::new(number(fields, 5, "timestamp")?, sequence),
+                kind: EventKind::Gap {
+                    process: process_identity(fields)?,
+                    tid: number(fields, 4, "tid")?,
+                    lost: positive(fields, 6, "lost event count")?,
+                    reason: required(fields, 7, "gap reason")?.to_owned(),
+                },
+                source_line: line_number,
+                protocol: ProtocolVersion::V3,
+            })
+        }
+        _ => Err(ProfError::new(ErrorKind::Parse, format!("unknown v3 operation {op:?}"))),
+    }
+}
+
+fn process_identity(fields: &[&str]) -> Result<ProcessIdentity> {
+    let pid = number(fields, 2, "pid")?;
+    let raw = required(fields, 3, "process epoch")?;
+    let epoch = if raw == "-" {
+        ProcessEpoch::Unspecified
+    } else {
+        ProcessEpoch::explicit(number(fields, 3, "process epoch")?)
+    };
+    Ok(ProcessIdentity::new(pid, epoch))
+}
+
 fn parse_v1(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceEvent> {
     let op = required(fields, 1, "operation")?;
     match op {
@@ -127,7 +219,7 @@ fn parse_v1(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
             Ok(TraceEvent {
                 order: EventOrder::new(number(fields, 4, "timestamp")?, sequence),
                 kind: EventKind::Allocate(AllocationEvent {
-                    pid: number(fields, 2, "pid")?,
+                    process: ProcessIdentity::legacy(number(fields, 2, "pid")?),
                     tid: number(fields, 3, "tid")?,
                     address: parse_address(required(fields, 5, "address")?)?,
                     size: positive(fields, 6, "size")?,
@@ -143,7 +235,8 @@ fn parse_v1(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
             Ok(TraceEvent {
                 order: EventOrder::new(number(fields, 4, "timestamp")?, sequence),
                 kind: EventKind::Free(FreeEvent {
-                    pid: number(fields, 2, "pid")?, tid: number(fields, 3, "tid")?,
+                    process: ProcessIdentity::legacy(number(fields, 2, "pid")?),
+                    tid: number(fields, 3, "tid")?,
                     address: parse_address(required(fields, 5, "address")?)?,
                 }),
                 source_line: line_number,

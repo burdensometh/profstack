@@ -1,4 +1,6 @@
-use crate::model::{EventKind, Fraction, ObjectId, StackTrace, TraceEvent};
+use crate::model::{
+    EventKind, Fraction, ObjectId, ProcessEpoch, ProcessId, ProcessIdentity, StackTrace, TraceEvent,
+};
 use crate::{ErrorKind, ProfError, Result};
 use std::collections::BTreeMap;
 
@@ -30,24 +32,37 @@ struct OpenObject {
 }
 
 /// A deliberately direct oracle. It keeps a flat live map and generation counters;
-/// it does not call lifecycle or aggregate code.
+/// it does not call lifecycle or aggregate code. Address spaces are keyed by full
+/// process identity, so a recycled pid starts a fresh generation sequence.
 pub fn reference_at(events: &[TraceEvent], cutoff: u64) -> Result<ReferenceSummary> {
     let mut sorted: Vec<_> = events.iter().filter(|event| event.timestamp() <= cutoff).collect();
     sorted.sort_by_key(|event| (event.timestamp(), event.order.sequence));
-    let mut generations = BTreeMap::<(u32, u64), u64>::new();
-    let mut open = BTreeMap::<(u32, u64), OpenObject>::new();
+    let mut generations = BTreeMap::<(ProcessIdentity, u64), u64>::new();
+    let mut open = BTreeMap::<(ProcessIdentity, u64), OpenObject>::new();
+    let mut current_epochs = BTreeMap::<ProcessId, ProcessEpoch>::new();
     let mut unknown_frees = 0usize;
     let mut overwritten = 0usize;
     for event in sorted {
+        let process = event.process();
+        // Mirror production: an explicit epoch change ends the old incarnation,
+        // dropping its outstanding objects. Legacy events are not tracked.
+        if let ProcessEpoch::Specified(epoch) = process.epoch {
+            if let Some(previous) = current_epochs.get(&process.pid).copied() {
+                if previous != process.epoch {
+                    open.retain(|(owner, _), _| !(owner.pid == process.pid && owner.epoch == previous));
+                }
+            }
+            current_epochs.insert(process.pid, ProcessEpoch::Specified(epoch));
+        }
         match &event.kind {
             EventKind::Allocate(allocation) => {
-                let key = (allocation.pid, allocation.address);
+                let key = (allocation.process, allocation.address);
                 if open.remove(&key).is_some() { overwritten += 1; }
                 let generation = generations.entry(key).or_default();
                 *generation = generation.checked_add(1)
                     .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "reference generation overflow"))?;
                 open.insert(key, OpenObject {
-                    id: ObjectId { pid: allocation.pid, address: allocation.address, generation: *generation },
+                    id: ObjectId { process: allocation.process, address: allocation.address, generation: *generation },
                     size: allocation.size,
                     probability_num: allocation.probability.numerator(),
                     probability_den: allocation.probability.denominator(),
@@ -55,7 +70,7 @@ pub fn reference_at(events: &[TraceEvent], cutoff: u64) -> Result<ReferenceSumma
                 });
             }
             EventKind::Free(free) => {
-                if open.remove(&(free.pid, free.address)).is_none() { unknown_frees += 1; }
+                if open.remove(&(free.process, free.address)).is_none() { unknown_frees += 1; }
             }
             EventKind::Snapshot { .. } | EventKind::Gap { .. } => {}
         }

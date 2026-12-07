@@ -48,7 +48,7 @@ pub fn aggregate_live(index: &LifecycleIndex, cutoff: u64) -> Result<AggregatedR
             .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "sampled byte count overflow"))?;
         estimated_bytes = estimated_bytes.checked_add(estimated)?;
 
-        let process = processes.entry(lifetime.id.pid).or_insert_with(|| ProcessRetention::new(lifetime.id.pid));
+        let process = processes.entry(lifetime.id.process.pid).or_insert_with(|| ProcessRetention::new(lifetime.id.process.pid));
         process.live_objects += 1;
         process.sampled_bytes = process.sampled_bytes.checked_add(sampled)
             .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "process sampled byte count overflow"))?;
@@ -63,7 +63,7 @@ pub fn aggregate_live(index: &LifecycleIndex, cutoff: u64) -> Result<AggregatedR
         stack.sampled_bytes = stack.sampled_bytes.checked_add(sampled)
             .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "stack sampled byte count overflow"))?;
         stack.estimated_bytes = stack.estimated_bytes.checked_add(estimated)?;
-        *stack.processes.entry(lifetime.id.pid).or_default() += 1;
+        *stack.processes.entry(lifetime.id.process.pid).or_default() += 1;
     }
 
     let mut stacks: Vec<_> = stacks.into_values().collect();
