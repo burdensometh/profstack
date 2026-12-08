@@ -1,10 +1,14 @@
 use profstack::aggregate::aggregate_live;
 use profstack::diff::{capture_snapshot, diff_snapshots, diff_stacks};
-use profstack::ingest::{canonical_line, legacy_sample, order_events, parse_address, parse_reader, validate_trace, ReorderConfig};
+use profstack::ingest::{
+    canonical_line, legacy_sample, merge_readers, parse_address, parse_reader, parse_reader_named,
+    render_merged, validate_trace, MergedTrace,
+};
 use profstack::lifecycle::{build_timeline, replay, ReplayConfig};
 use profstack::reference::{audit_trace, generate_workload, reference_at, WorkloadConfig};
 use profstack::report::{explain_address, render_diff, render_explanation, render_retention, render_validation};
 use profstack::{ErrorKind, ProfError, Result};
+use std::collections::BTreeSet;
 use std::env;
 use std::fs::File;
 use std::io::{BufReader, Write};
@@ -23,6 +27,7 @@ fn run(args: Vec<String>) -> Result<()> {
     match command {
         "replay" => command_replay(&args[1..]),
         "diff" => command_diff(&args[1..]),
+        "merge" => command_merge(&args[1..]),
         "explain" => command_explain(&args[1..]),
         "validate" => command_validate(&args[1..]),
         "canonicalize" => command_canonicalize(&args[1..]),
@@ -39,14 +44,20 @@ fn run(args: Vec<String>) -> Result<()> {
 }
 
 fn command_replay(args: &[String]) -> Result<()> {
-    let path = required(args, 0, "trace path")?;
+    let paths = positional_paths(args)?;
     let cutoff = option_u64(args, "--at")?.unwrap_or(u64::MAX);
     let window = option_u64(args, "--window")?.unwrap_or(0);
     let top = option_usize(args, "--top")?.unwrap_or(10);
-    let (ordered, reorder_anomalies) = load(path, window)?;
-    let state = replay(&ordered, ReplayConfig::default());
+    let merged = load_merged(&paths, window)?;
+    let state = replay(&merged.events, ReplayConfig::default());
     let retention = aggregate_live(&state.index, cutoff)?;
-    print!("{}", render_retention(&retention, state.anomalies.len() + reorder_anomalies, top));
+    // Replay re-emits merge conflicts attached to the affected object; count
+    // the distinct anomaly records instead of summing both anomaly vectors.
+    let anomaly_count = state.anomalies.len() + merged.anomalies.iter().filter(|value| {
+        !matches!(value.kind, profstack::model::AnomalyKind::MergeConflict)
+    }).count();
+    print!("{}", render_retention(&retention, anomaly_count, top));
+    print_merge_evidence(&merged);
     for anomaly in state.anomalies.iter().take(50) {
         println!("ANOMALY kind={} pid={} tid={} timestamp={} address={} detail={}", anomaly.kind,
             anomaly.pid, anomaly.tid, anomaly.order.timestamp,
@@ -57,15 +68,30 @@ fn command_replay(args: &[String]) -> Result<()> {
 }
 
 fn command_diff(args: &[String]) -> Result<()> {
-    let path = required(args, 0, "trace path")?;
-    let from = parse_u64(required(args, 1, "from timestamp")?, "from timestamp")?;
-    let to = parse_u64(required(args, 2, "to timestamp")?, "to timestamp")?;
+    let from = parse_u64(required(args, 0, "from timestamp")?, "from timestamp")?;
+    let to = parse_u64(required(args, 1, "to timestamp")?, "to timestamp")?;
+    let paths = positional_paths(&args[2..])?;
     let window = option_u64(args, "--window")?.unwrap_or(0);
-    let (ordered, _) = load(path, window)?;
-    let state = replay(&ordered, ReplayConfig::default());
+    let merged = load_merged(&paths, window)?;
+    let state = replay(&merged.events, ReplayConfig::default());
     let before = capture_snapshot(&state.index, from)?;
     let after = capture_snapshot(&state.index, to)?;
     print!("{}", render_diff(&diff_snapshots(&before, &after)?));
+    print_merge_evidence(&merged);
+    Ok(())
+}
+
+fn command_merge(args: &[String]) -> Result<()> {
+    let output = option_value(args, "--output")?;
+    let window = option_u64(args, "--window")?.unwrap_or(0);
+    let paths = positional_paths(args)?;
+    let merged = load_merged(&paths, window)?;
+    let rendered = render_merged(&merged);
+    match output {
+        Some(path) => write_new(path, rendered.as_bytes())?,
+        None => print!("{rendered}"),
+    }
+    print_merge_evidence(&merged);
     Ok(())
 }
 
@@ -197,10 +223,85 @@ fn command_benchmark(args: &[String]) -> Result<()> {
 }
 
 fn load(path: &str, window_ns: u64) -> Result<(Vec<profstack::model::TraceEvent>, usize)> {
-    let parsed = parse_reader(BufReader::new(File::open(path)?))?;
-    let ordered = order_events(parsed.events, ReorderConfig { window_ns });
-    let count = ordered.anomalies.len();
-    Ok((ordered.events, count))
+    let label = source_labels(&[path.to_owned()]).remove(0);
+    let parsed = parse_reader_named(BufReader::new(File::open(path)?), &label)?;
+    let merged = profstack::ingest::merge_single(label, parsed, window_ns)?;
+    let count = merged.anomalies.len();
+    Ok((merged.events, count))
+}
+
+/// Positional trace paths. Option names and their values are skipped so flags
+/// may appear in any position. At least one path is required.
+fn positional_paths(args: &[String]) -> Result<Vec<String>> {
+    let mut paths = Vec::new();
+    let mut skip_next = false;
+    const OPTIONS_WITH_VALUE: &[&str] = &["--at", "--window", "--top", "--output"];
+    for arg in args {
+        if skip_next { skip_next = false; continue; }
+        if OPTIONS_WITH_VALUE.iter().any(|name| arg.as_str() == *name) {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--") { continue; }
+        paths.push(arg.clone());
+    }
+    if paths.is_empty() {
+        return Err(ProfError::new(ErrorKind::Query, "missing trace path"));
+    }
+    Ok(paths)
+}
+
+/// Stable provenance label: file name when unique, full path otherwise.
+fn source_labels(paths: &[String]) -> Vec<String> {
+    let mut names = std::collections::BTreeMap::<String, usize>::new();
+    for path in paths {
+        let name = Path::new(path).file_name()
+            .and_then(|value| value.to_str()).unwrap_or(path.as_str()).to_owned();
+        *names.entry(name).or_default() += 1;
+    }
+    paths.iter().map(|path| {
+        let name = Path::new(path).file_name()
+            .and_then(|value| value.to_str()).unwrap_or(path.as_str()).to_owned();
+        if names[&name] > 1 { path.clone() } else { name }
+    }).collect()
+}
+
+/// Merge entry shared by every multi-file command. A single file goes through
+/// the same pipeline, so single- and multi-file semantics never drift.
+fn load_merged(paths: &[String], window_ns: u64) -> Result<MergedTrace> {
+    let labels = source_labels(paths);
+    let mut unique = BTreeSet::new();
+    for label in &labels {
+        if !unique.insert(label.clone()) {
+            return Err(ProfError::new(ErrorKind::Query, format!("collection source label {label:?} is not unique")));
+        }
+    }
+    let mut inputs: Vec<(String, BufReader<File>)> = Vec::new();
+    for (path, label) in paths.iter().zip(labels) {
+        inputs.push((label, BufReader::new(File::open(path)?)));
+    }
+    merge_readers(&mut inputs, window_ns)
+}
+
+fn print_merge_evidence(merged: &MergedTrace) {
+    let report = &merged.report;
+    println!("MERGE sources={} input_events={} adopted_events={} suppressed_duplicates={} conflicts={} quarantined_objects={}",
+        report.sources.len(), report.input_events, report.adopted_events,
+        report.suppressed_duplicates, report.conflict_count, report.quarantined_identities);
+    for duplicate in &report.duplicates {
+        println!("DUPLICATE identity={} adopted={} suppressed={}",
+            duplicate.identity, duplicate.adopted_origin.tag(), duplicate.duplicate_origin.tag());
+    }
+    for conflict in &report.conflicts {
+        println!("CONFLICT id={} identity={} quarantine={} reason={} adopted={}",
+            conflict.conflict_id, conflict.identity, conflict.quarantines_object,
+            conflict.reason.replace(' ', "\\s"), conflict.adopted_origin.tag());
+        for variant in &conflict.variants {
+            println!("VARIANT conflict={} origin={} adopted={} payload={}",
+                conflict.conflict_id, variant.origin.tag(), variant.adopted,
+                variant.payload.replace(' ', "\\s").replace('|', "\\p"));
+        }
+    }
 }
 
 fn write_new(path: &str, contents: &[u8]) -> Result<()> {
@@ -234,5 +335,5 @@ fn parse_u64(value: &str, label: &str) -> Result<u64> { value.parse().map_err(|_
 fn parse_u32(value: &str, label: &str) -> Result<u32> { value.parse().map_err(|_| ProfError::new(ErrorKind::Query, format!("invalid {label}"))) }
 
 fn print_help() {
-    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]");
+    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE... [--at NS] [--window NS] [--top N]\n  diff FROM_NS TO_NS TRACE... [--window NS]\n  merge TRACE... [--output FILE] [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]\n\nMultiple TRACE paths merge overlapping collection logs: byte-identical records\ncollapse into one adopted fact with full provenance, contradictory records\nquarantine the affected object while other objects keep replaying.");
 }

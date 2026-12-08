@@ -46,16 +46,31 @@ pub fn reference_at(events: &[TraceEvent], cutoff: u64) -> Result<ReferenceSumma
                 let generation = generations.entry(key).or_default();
                 *generation = generation.checked_add(1)
                     .ok_or_else(|| ProfError::new(ErrorKind::Arithmetic, "reference generation overflow"))?;
-                open.insert(key, OpenObject {
-                    id: ObjectId { pid: allocation.pid, address: allocation.address, generation: *generation },
-                    size: allocation.size,
-                    probability_num: allocation.probability.numerator(),
-                    probability_den: allocation.probability.denominator(),
-                    stack: allocation.stack.clone(),
-                });
+                // A quarantined allocation still consumes a generation so the
+                // identity numbering matches production, but its object never
+                // enters the live map and therefore never contributes bytes.
+                if !event.is_quarantined() {
+                    open.insert(key, OpenObject {
+                        id: ObjectId { pid: allocation.pid, address: allocation.address, generation: *generation },
+                        size: allocation.size,
+                        probability_num: allocation.probability.numerator(),
+                        probability_den: allocation.probability.denominator(),
+                        stack: allocation.stack.clone(),
+                    });
+                }
             }
             EventKind::Free(free) => {
-                if open.remove(&(free.pid, free.address)).is_none() { unknown_frees += 1; }
+                let removed = open.remove(&(free.pid, free.address));
+                match (removed.is_some(), event.is_quarantined()) {
+                    // Normal free of a live object.
+                    (true, false) => {}
+                    // Conflict free: the object is stopped, not counted unknown.
+                    (true, true) => {}
+                    // Conflict free with no live object is evidence, not an
+                    // ordinary unknown free.
+                    (false, true) => {}
+                    (false, false) => unknown_frees += 1,
+                }
             }
             EventKind::Snapshot { .. } | EventKind::Gap { .. } => {}
         }

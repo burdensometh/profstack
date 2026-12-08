@@ -1,5 +1,5 @@
 use crate::lifecycle::LifecycleIndex;
-use crate::model::{Address, ClosureReason, ProcessId, StackTrace};
+use crate::model::{Address, ClosureReason, EventOrigin, ProcessId, StackTrace};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExplainGeneration {
@@ -11,6 +11,10 @@ pub struct ExplainGeneration {
     pub size: u64,
     pub stack: StackTrace,
     pub closure: ClosureReason,
+    pub origin: EventOrigin,
+    pub duplicate_origins: Vec<EventOrigin>,
+    pub quarantined: bool,
+    pub quarantine_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,6 +35,10 @@ pub fn explain_address(index: &LifecycleIndex, pid: ProcessId, address: Address)
             size: value.size,
             stack: value.stack.clone(),
             closure: value.closure,
+            origin: value.origin.clone(),
+            duplicate_origins: value.duplicate_origins.clone(),
+            quarantined: value.quarantined,
+            quarantine_reason: value.quarantine_reason.clone(),
         }).collect()
     }).unwrap_or_default();
     AddressExplanation { pid, address, generations }

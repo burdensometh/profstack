@@ -30,11 +30,13 @@ pub fn render_diff(value: &SnapshotDiff) -> String {
         value.from, value.to, value.retained, value.allocated, value.freed, value.reused,
         value.sampled_delta, value.estimated_delta).unwrap();
     for entry in &value.entries {
-        writeln!(out, "OBJECT kind={} pid={} address=0x{:x} before={} after={} sampled_delta={} estimated_delta={} before_stack={} after_stack={}",
+        writeln!(out, "OBJECT kind={} pid={} address=0x{:x} before={} after={} sampled_delta={} estimated_delta={} before_origin={} after_origin={} before_stack={} after_stack={}",
             entry.kind, entry.pid, entry.address,
             entry.before.map(|id| id.to_string()).unwrap_or_else(|| "-".to_owned()),
             entry.after.map(|id| id.to_string()).unwrap_or_else(|| "-".to_owned()),
             entry.sampled_delta, entry.estimated_delta,
+            entry.before_origin.as_ref().map(|origin| escape(&origin.tag())).unwrap_or_else(|| "-".to_owned()),
+            entry.after_origin.as_ref().map(|origin| escape(&origin.tag())).unwrap_or_else(|| "-".to_owned()),
             entry.before_stack.as_ref().map(|stack| escape(&stack.folded())).unwrap_or_else(|| "-".to_owned()),
             entry.after_stack.as_ref().map(|stack| escape(&stack.folded())).unwrap_or_else(|| "-".to_owned())).unwrap();
     }
@@ -45,12 +47,20 @@ pub fn render_explanation(value: &AddressExplanation) -> String {
     let mut out = String::new();
     writeln!(out, "ADDRESS pid={} address=0x{:x} generations={}", value.pid, value.address, value.generations.len()).unwrap();
     for generation in &value.generations {
-        let closure = match generation.closure { ClosureReason::Live => "live", ClosureReason::Freed => "freed", ClosureReason::Overwritten => "overwritten" };
-        writeln!(out, "GENERATION id={} allocated_at={} allocation_tid={} released_at={} release_tid={} size={} closure={} stack={}",
+        let closure = match generation.closure {
+            ClosureReason::Live => "live",
+            ClosureReason::Freed => "freed",
+            ClosureReason::Overwritten => "overwritten",
+            ClosureReason::Quarantined => "quarantined",
+        };
+        writeln!(out, "GENERATION id={} allocated_at={} allocation_tid={} released_at={} release_tid={} size={} closure={} origin={} duplicates={} quarantine_reason={} stack={}",
             generation.generation, generation.allocated_at, generation.allocation_tid,
             generation.released_at.map(|value| value.to_string()).unwrap_or_else(|| "-".to_owned()),
             generation.release_tid.map(|value| value.to_string()).unwrap_or_else(|| "-".to_owned()),
-            generation.size, closure, escape(&generation.stack.folded())).unwrap();
+            generation.size, closure, escape(&generation.origin.tag()),
+            generation.duplicate_origins.len(),
+            generation.quarantine_reason.as_deref().unwrap_or("-"),
+            escape(&generation.stack.folded())).unwrap();
     }
     out
 }
