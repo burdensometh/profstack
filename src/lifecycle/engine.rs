@@ -61,6 +61,21 @@ pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
                 }
                 let generation = history.next_generation();
                 let id = ObjectId { pid: allocation.pid, address: allocation.address, generation };
+                let quarantined = event.is_quarantined();
+                let quarantine_reason = event.conflict.as_ref().map(|value| value.reason.clone());
+                if quarantined {
+                    result.anomalies.push(Anomaly {
+                        kind: AnomalyKind::MergeConflict,
+                        order: event.order,
+                        pid: allocation.pid,
+                        tid: allocation.tid,
+                        address: Some(allocation.address),
+                        detail: format!(
+                            "object {id} quarantined at allocation: {}",
+                            quarantine_reason.clone().unwrap_or_else(|| "collection conflict".to_owned())
+                        ),
+                    });
+                }
                 history.generations.push(ObjectLifetime {
                     id,
                     allocation: event.order,
@@ -70,9 +85,13 @@ pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
                     stack: allocation.stack.clone(),
                     release: None,
                     release_tid: None,
-                    closure: ClosureReason::Live,
+                    closure: if quarantined { ClosureReason::Quarantined } else { ClosureReason::Live },
+                    origin: event.origin.clone(),
+                    duplicate_origins: event.duplicate_origins.clone(),
+                    quarantined,
+                    quarantine_reason,
                 });
-                if allocation.stack.is_unknown() {
+                if allocation.stack.is_unknown() && !quarantined {
                     result.anomalies.push(Anomaly {
                         kind: AnomalyKind::MissingStack,
                         order: event.order,
@@ -85,6 +104,7 @@ pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
             }
             EventKind::Free(free) => {
                 result.stats.frees += 1;
+                let conflict = event.conflict.as_ref();
                 match result.index.history_mut(free.pid, free.address).live_mut() {
                     Some(lifetime) => {
                         lifetime.release = Some(event.order);
@@ -100,15 +120,49 @@ pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
                                 detail: format!("object {} allocated on tid {} and freed on tid {}", lifetime.id, lifetime.allocation_tid, free.tid),
                             });
                         }
+                        if let Some(marker) = conflict.filter(|value| value.quarantines_object) {
+                            lifetime.quarantined = true;
+                            lifetime.closure = ClosureReason::Quarantined;
+                            lifetime.quarantine_reason = Some(marker.reason.clone());
+                            result.anomalies.push(Anomaly {
+                                kind: AnomalyKind::MergeConflict,
+                                order: event.order,
+                                pid: free.pid,
+                                tid: free.tid,
+                                address: Some(free.address),
+                                detail: format!(
+                                    "object {} quarantined at free: {}",
+                                    lifetime.id, marker.reason
+                                ),
+                            });
+                        }
                     }
-                    None => result.anomalies.push(Anomaly {
-                        kind: AnomalyKind::UnknownFree,
-                        order: event.order,
-                        pid: free.pid,
-                        tid: free.tid,
-                        address: Some(free.address),
-                        detail: "free has no live allocation in the same process address space".to_owned(),
-                    }),
+                    None => {
+                        match conflict.filter(|value| value.quarantines_object) {
+                            // A contradictory free with no live object is a
+                            // collection conflict, not an ordinary unknown free:
+                            // there is no object left to stop, but the evidence
+                            // must still be recorded exactly once.
+                            Some(marker) => result.anomalies.push(Anomaly {
+                                kind: AnomalyKind::MergeConflict,
+                                order: event.order,
+                                pid: free.pid,
+                                tid: free.tid,
+                                address: Some(free.address),
+                                detail: format!(
+                                    "free conflict has no live object to quarantine: {}", marker.reason
+                                ),
+                            }),
+                            None => result.anomalies.push(Anomaly {
+                                kind: AnomalyKind::UnknownFree,
+                                order: event.order,
+                                pid: free.pid,
+                                tid: free.tid,
+                                address: Some(free.address),
+                                detail: "free has no live allocation in the same process address space".to_owned(),
+                            }),
+                        }
+                    }
                 }
             }
             EventKind::Snapshot { pid, label, .. } => {

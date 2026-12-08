@@ -1,5 +1,5 @@
 use super::HeapSnapshot;
-use crate::model::{Address, Fraction, ObjectId, ProcessId, SignedFraction, StackTrace};
+use crate::model::{Address, EventOrigin, ObjectId, ProcessId, SignedFraction, StackTrace};
 use crate::{ErrorKind, ProfError, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -24,6 +24,11 @@ pub struct DiffEntry {
     pub estimated_delta: SignedFraction,
     pub before_stack: Option<StackTrace>,
     pub after_stack: Option<StackTrace>,
+    /// Provenance of the adopted collection fact on each side, so every byte
+    /// change in the diff can be traced back to its source file and original
+    /// in-file event sequence.
+    pub before_origin: Option<EventOrigin>,
+    pub after_origin: Option<EventOrigin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +66,7 @@ pub fn diff_snapshots(before: &HeapSnapshot, after: &HeapSnapshot) -> Result<Sna
                     kind: DiffKind::Retained, before: Some(*left_id), after: Some(*right_id), pid, address,
                     sampled_delta: 0, estimated_delta: SignedFraction::new(false, 0, 1),
                     before_stack: Some(object.stack.clone()), after_stack: Some(object.stack.clone()),
+                    before_origin: Some(object.origin.clone()), after_origin: Some(object.origin.clone()),
                 });
             }
             (Some(left_id), Some(right_id)) => {
@@ -72,6 +78,7 @@ pub fn diff_snapshots(before: &HeapSnapshot, after: &HeapSnapshot) -> Result<Sna
                     sampled_delta: signed_delta(left.size as u128, right.size as u128)?,
                     estimated_delta: right.estimated_bytes.checked_sub(left.estimated_bytes)?,
                     before_stack: Some(left.stack.clone()), after_stack: Some(right.stack.clone()),
+                    before_origin: Some(left.origin.clone()), after_origin: Some(right.origin.clone()),
                 });
             }
             (None, Some(right_id)) => {
@@ -82,6 +89,7 @@ pub fn diff_snapshots(before: &HeapSnapshot, after: &HeapSnapshot) -> Result<Sna
                     sampled_delta: to_i128(right.size as u128)?,
                     estimated_delta: SignedFraction::new(false, right.estimated_bytes.numerator(), right.estimated_bytes.denominator()),
                     before_stack: None, after_stack: Some(right.stack.clone()),
+                    before_origin: None, after_origin: Some(right.origin.clone()),
                 });
             }
             (Some(left_id), None) => {
@@ -92,6 +100,7 @@ pub fn diff_snapshots(before: &HeapSnapshot, after: &HeapSnapshot) -> Result<Sna
                     sampled_delta: -to_i128(left.size as u128)?,
                     estimated_delta: SignedFraction::new(true, left.estimated_bytes.numerator(), left.estimated_bytes.denominator()),
                     before_stack: Some(left.stack.clone()), after_stack: None,
+                    before_origin: Some(left.origin.clone()), after_origin: None,
                 });
             }
             (None, None) => unreachable!(),

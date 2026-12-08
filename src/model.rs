@@ -8,9 +8,12 @@ pub type ProcessId = u32;
 pub type ThreadId = u32;
 pub type Address = u64;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EventOrder {
     pub timestamp: Timestamp,
+    /// Sequence within the file the event was parsed from (see [`EventOrigin`]).
+    /// Merge assigns a new global sequence after deduplication; the original
+    /// sequence always stays available on the origin.
     pub sequence: u64,
 }
 
@@ -22,6 +25,40 @@ impl EventOrder {
     pub fn is_visible_at(self, cutoff: Timestamp) -> bool {
         self.timestamp <= cutoff
     }
+}
+
+/// Collection provenance of one event. `source` names the collection file the
+/// event was read from and `sequence` is its zero-based event index inside that
+/// file, before any merge, reorder or deduplication.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EventOrigin {
+    pub source: String,
+    pub sequence: u64,
+    pub line: usize,
+}
+
+impl EventOrigin {
+    pub fn single_file(sequence: u64, line: usize) -> Self {
+        Self { source: "trace".to_owned(), sequence, line }
+    }
+
+    pub fn new(source: impl Into<String>, sequence: u64, line: usize) -> Self {
+        Self { source: source.into(), sequence, line }
+    }
+
+    pub fn tag(&self) -> String {
+        format!("{}#{}", self.source, self.sequence)
+    }
+}
+
+/// Why an event or object was quarantined by the merge entry. A conflict always
+/// keeps every contradictory record on [`crate::ingest::MergeConflict`]; the
+/// adopted event carries this marker so replay can stop the affected object.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConflictMarker {
+    pub conflict_id: u64,
+    pub reason: String,
+    pub quarantines_object: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -256,15 +293,95 @@ pub struct TraceEvent {
     pub kind: EventKind,
     pub source_line: usize,
     pub protocol: ProtocolVersion,
+    /// Collection file and original in-file event sequence.
+    pub origin: EventOrigin,
+    /// Origins of byte-identical duplicate records suppressed at merge.
+    /// The adopted record is always listed in `origin` and keeps every
+    /// duplicate's provenance here, so the same physical event affects an
+    /// object's byte totals exactly once.
+    pub duplicate_origins: Vec<EventOrigin>,
+    /// Set only by the merge entry when contradictory records share an
+    /// identity. The conflict evidence itself lives on the merge report.
+    pub conflict: Option<ConflictMarker>,
 }
 
 impl TraceEvent {
     pub fn timestamp(&self) -> Timestamp { self.order.timestamp }
     pub fn pid(&self) -> ProcessId { self.kind.pid() }
+    pub fn is_quarantined(&self) -> bool { self.conflict.as_ref().is_some_and(|value| value.quarantines_object) }
+    pub fn all_origins(&self) -> Vec<&EventOrigin> {
+        let mut origins = vec![&self.origin];
+        origins.extend(self.duplicate_origins.iter());
+        origins
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProtocolVersion { V1, V2 }
+
+/// Source-independent event identity. Two collection records describe the same
+/// physical event when they are the same operation on the same process/address
+/// at the same timestamp (snapshots and gaps key without an address). Payload
+/// bytes not part of the identity are still compared at the merge entry, so
+/// differing sizes or stacks under one identity surface as conflicts instead
+/// of silent double counting.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum EventIdentity {
+    Allocate { pid: ProcessId, timestamp: Timestamp, address: Address },
+    Free { pid: ProcessId, timestamp: Timestamp, address: Address },
+    Snapshot { pid: ProcessId, timestamp: Timestamp },
+    Gap { pid: ProcessId, timestamp: Timestamp },
+}
+
+impl EventIdentity {
+    pub fn of(event: &TraceEvent) -> Self {
+        let timestamp = event.timestamp();
+        match &event.kind {
+            EventKind::Allocate(value) => Self::Allocate { pid: value.pid, timestamp, address: value.address },
+            EventKind::Free(value) => Self::Free { pid: value.pid, timestamp, address: value.address },
+            EventKind::Snapshot { pid, .. } => Self::Snapshot { pid: *pid, timestamp },
+            EventKind::Gap { pid, .. } => Self::Gap { pid: *pid, timestamp },
+        }
+    }
+
+    pub fn pid(&self) -> ProcessId {
+        match self {
+            Self::Allocate { pid, .. } | Self::Free { pid, .. }
+            | Self::Snapshot { pid, .. } | Self::Gap { pid, .. } => *pid,
+        }
+    }
+
+    pub fn timestamp(&self) -> Timestamp {
+        match self {
+            Self::Allocate { timestamp, .. } | Self::Free { timestamp, .. }
+            | Self::Snapshot { timestamp, .. } | Self::Gap { timestamp, .. } => *timestamp,
+        }
+    }
+
+    pub fn address(&self) -> Option<Address> {
+        match self {
+            Self::Allocate { address, .. } | Self::Free { address, .. } => Some(*address),
+            Self::Snapshot { .. } | Self::Gap { .. } => None,
+        }
+    }
+
+    /// Allocation and free contradictions poison an object; snapshot and gap
+    /// contradictions are evidence only and leave every object untouched.
+    pub fn quarantines_object(&self) -> bool {
+        matches!(self, Self::Allocate { .. } | Self::Free { .. })
+    }
+}
+
+impl fmt::Display for EventIdentity {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Allocate { pid, timestamp, address } => write!(formatter, "alloc pid={pid} ts={timestamp} addr=0x{address:x}"),
+            Self::Free { pid, timestamp, address } => write!(formatter, "free pid={pid} ts={timestamp} addr=0x{address:x}"),
+            Self::Snapshot { pid, timestamp } => write!(formatter, "snapshot pid={pid} ts={timestamp}"),
+            Self::Gap { pid, timestamp } => write!(formatter, "gap pid={pid} ts={timestamp}"),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ObjectId {
@@ -290,10 +407,20 @@ pub struct ObjectLifetime {
     pub release: Option<EventOrder>,
     pub release_tid: Option<ThreadId>,
     pub closure: ClosureReason,
+    /// Collection fact adopted for the allocation, with every duplicate's
+    /// provenance in `duplicate_origins`.
+    pub origin: EventOrigin,
+    pub duplicate_origins: Vec<EventOrigin>,
+    /// Stopped because contradictory collection facts share its identity.
+    /// A quarantined object stays in the index for evidence but is never
+    /// live, so it contributes zero sampled or estimated bytes.
+    pub quarantined: bool,
+    pub quarantine_reason: Option<String>,
 }
 
 impl ObjectLifetime {
     pub fn is_live_at(&self, cutoff: Timestamp) -> bool {
+        if self.quarantined { return false; }
         if self.allocation.timestamp > cutoff { return false; }
         match self.release { Some(order) => order.timestamp > cutoff, None => true }
     }
@@ -304,7 +431,7 @@ impl ObjectLifetime {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ClosureReason { Live, Freed, Overwritten }
+pub enum ClosureReason { Live, Freed, Overwritten, Quarantined }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AnomalyKind {
@@ -314,6 +441,7 @@ pub enum AnomalyKind {
     LateEvent,
     MissingStack,
     ObservationGap,
+    MergeConflict,
 }
 
 impl fmt::Display for AnomalyKind {
@@ -325,6 +453,7 @@ impl fmt::Display for AnomalyKind {
             Self::LateEvent => "late_event",
             Self::MissingStack => "missing_stack",
             Self::ObservationGap => "observation_gap",
+            Self::MergeConflict => "merge_conflict",
         })
     }
 }
@@ -406,6 +535,8 @@ mod tests {
             allocation: EventOrder::new(10, 0), allocation_tid: 1, size: 4,
             probability: SamplingProbability::always(), stack: StackTrace::unknown(),
             release: Some(EventOrder::new(20, 1)), release_tid: Some(2), closure: ClosureReason::Freed,
+            origin: EventOrigin::single_file(0, 1), duplicate_origins: Vec::new(),
+            quarantined: false, quarantine_reason: None,
         };
         assert!(lifetime.is_live_at(19));
         assert!(!lifetime.is_live_at(20));

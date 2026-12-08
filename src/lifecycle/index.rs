@@ -10,8 +10,14 @@ impl AddressHistory {
     pub fn latest(&self) -> Option<&ObjectLifetime> { self.generations.last() }
     pub fn latest_mut(&mut self) -> Option<&mut ObjectLifetime> { self.generations.last_mut() }
     pub fn next_generation(&self) -> u64 { self.generations.last().map_or(1, |value| value.id.generation + 1) }
-    pub fn live(&self) -> Option<&ObjectLifetime> { self.generations.iter().rev().find(|value| value.release.is_none()) }
-    pub fn live_mut(&mut self) -> Option<&mut ObjectLifetime> { self.generations.iter_mut().rev().find(|value| value.release.is_none()) }
+    /// Quarantined generations are stopped objects: they stay in the index as
+    /// conflict evidence but never count as live and never absorb later frees.
+    pub fn live(&self) -> Option<&ObjectLifetime> {
+        self.generations.iter().rev().find(|value| value.release.is_none() && !value.quarantined)
+    }
+    pub fn live_mut(&mut self) -> Option<&mut ObjectLifetime> {
+        self.generations.iter_mut().rev().find(|value| value.release.is_none() && !value.quarantined)
+    }
 }
 
 #[derive(Clone, Debug, Default)]

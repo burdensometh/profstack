@@ -1,6 +1,6 @@
 use crate::aggregate::{aggregate_live, RetentionSummary};
 use crate::lifecycle::LifecycleIndex;
-use crate::model::{Fraction, ObjectId, StackTrace};
+use crate::model::{EventOrigin, Fraction, ObjectId, StackTrace};
 use crate::Result;
 use std::collections::BTreeMap;
 
@@ -11,6 +11,10 @@ pub struct SnapshotObject {
     pub estimated_bytes: Fraction,
     pub stack: StackTrace,
     pub allocation_timestamp: u64,
+    /// Adopted collection fact for the object's allocation, including the
+    /// provenance of every byte-identical duplicate merged into it.
+    pub origin: EventOrigin,
+    pub duplicate_origins: Vec<EventOrigin>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +34,8 @@ pub fn capture_snapshot(index: &LifecycleIndex, cutoff: u64) -> Result<HeapSnaps
             estimated_bytes: lifetime.weighted_bytes()?,
             stack: lifetime.stack.clone(),
             allocation_timestamp: lifetime.allocation.timestamp,
+            origin: lifetime.origin.clone(),
+            duplicate_origins: lifetime.duplicate_origins.clone(),
         });
     }
     Ok(HeapSnapshot { cutoff, objects, summary: retention.summary })
