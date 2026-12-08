@@ -70,6 +70,7 @@ fn deterministic_workload_audits_at_every_timestamp() {
         processes: 2,
         objects_per_process: 30,
         reuse_every: 5,
+        handoff_every: 0,
         sampling_denominator: 8,
         seed: 99,
     });
@@ -77,4 +78,30 @@ fn deterministic_workload_audits_at_every_timestamp() {
     let report = audit_trace(&events, true).unwrap();
     assert!(report.is_match(), "{:?}", report.mismatches);
     assert!(report.checked_cutoffs > 50);
+}
+
+#[test]
+fn workload_with_handoffs_audits_ownership_and_conserves() {
+    let text = generate_workload(WorkloadConfig {
+        processes: 3,
+        objects_per_process: 40,
+        reuse_every: 6,
+        handoff_every: 2,
+        sampling_denominator: 8,
+        seed: 7,
+    });
+    let (events, state) = replay_text(&text);
+    // Production and the independent reference must agree on holder-grouped bytes.
+    let report = audit_trace(&events, true).unwrap();
+    assert!(report.is_match(), "{:?}", report.mismatches);
+    assert!(state.stats.applied_handoffs > 0);
+    // Every window's ownership summary reconciles object detail with per-process totals.
+    let cutoffs: Vec<u64> = events.iter().map(|event| event.timestamp()).collect();
+    for window in cutoffs.windows(2).step_by(7) {
+        let before = profstack::diff::capture_snapshot(&state.index, window[0]).unwrap();
+        let after = profstack::diff::capture_snapshot(&state.index, window[1]).unwrap();
+        let diff = profstack::diff::diff_snapshots(&before, &after).unwrap();
+        assert_eq!(diff.process_sampled_sum(), diff.sampled_delta);
+        assert_eq!(diff.holder_sampled_total(), diff.sampled_delta);
+    }
 }

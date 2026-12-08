@@ -1,6 +1,6 @@
 use crate::model::{
-    AllocationEvent, EventKind, EventOrder, FreeEvent, ProtocolVersion, SamplingProbability,
-    StackTrace, TraceEvent, TraceMetadata,
+    AllocationEvent, EventKind, EventOrder, FreeEvent, HandoffEvent, Holder, ProtocolVersion,
+    SamplingProbability, StackTrace, TraceEvent, TraceMetadata,
 };
 use crate::{ErrorKind, ProfError, Result};
 use super::parse_address;
@@ -56,7 +56,7 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
     let op = required(fields, 1, "operation")?;
     match op {
         "ALLOC" => {
-            require_len(fields, 10, "v2 allocation")?;
+            require_len_range(fields, 10, 11, "v2 allocation")?;
             let timestamp = number(fields, 4, "timestamp")?;
             let probability = SamplingProbability::new(
                 number(fields, 7, "sampling numerator")?,
@@ -71,6 +71,7 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
                     size: positive(fields, 6, "size")?,
                     probability,
                     stack: StackTrace::parse(required(fields, 9, "stack")?),
+                    holder: optional_holder(fields, 10),
                 }),
                 source_line: line_number,
                 protocol: ProtocolVersion::V2,
@@ -84,6 +85,21 @@ fn parse_v2(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
                     pid: number(fields, 2, "pid")?,
                     tid: number(fields, 3, "tid")?,
                     address: parse_address(required(fields, 5, "address")?)?,
+                }),
+                source_line: line_number,
+                protocol: ProtocolVersion::V2,
+            })
+        }
+        "HANDOFF" => {
+            require_len_range(fields, 7, 8, "v2 handoff")?;
+            Ok(TraceEvent {
+                order: EventOrder::new(number(fields, 4, "timestamp")?, sequence),
+                kind: EventKind::Handoff(HandoffEvent {
+                    pid: number(fields, 2, "pid")?,
+                    tid: number(fields, 3, "tid")?,
+                    address: parse_address(required(fields, 5, "address")?)?,
+                    holder: Holder::parse(required(fields, 6, "holder")?),
+                    generation: optional_generation(fields, 7)?,
                 }),
                 source_line: line_number,
                 protocol: ProtocolVersion::V2,
@@ -122,7 +138,7 @@ fn parse_v1(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
     let op = required(fields, 1, "operation")?;
     match op {
         "A" => {
-            require_len(fields, 9, "v1 allocation")?;
+            require_len_range(fields, 9, 10, "v1 allocation")?;
             let sample_rate: u64 = positive(fields, 7, "sample rate")?;
             Ok(TraceEvent {
                 order: EventOrder::new(number(fields, 4, "timestamp")?, sequence),
@@ -133,6 +149,7 @@ fn parse_v1(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
                     size: positive(fields, 6, "size")?,
                     probability: SamplingProbability::new(1, sample_rate)?,
                     stack: StackTrace::parse(required(fields, 8, "stack")?),
+                    holder: optional_holder(fields, 9),
                 }),
                 source_line: line_number,
                 protocol: ProtocolVersion::V1,
@@ -145,6 +162,20 @@ fn parse_v1(fields: &[&str], line_number: usize, sequence: u64) -> Result<TraceE
                 kind: EventKind::Free(FreeEvent {
                     pid: number(fields, 2, "pid")?, tid: number(fields, 3, "tid")?,
                     address: parse_address(required(fields, 5, "address")?)?,
+                }),
+                source_line: line_number,
+                protocol: ProtocolVersion::V1,
+            })
+        }
+        "H" => {
+            require_len_range(fields, 7, 8, "v1 handoff")?;
+            Ok(TraceEvent {
+                order: EventOrder::new(number(fields, 4, "timestamp")?, sequence),
+                kind: EventKind::Handoff(HandoffEvent {
+                    pid: number(fields, 2, "pid")?, tid: number(fields, 3, "tid")?,
+                    address: parse_address(required(fields, 5, "address")?)?,
+                    holder: Holder::parse(required(fields, 6, "holder")?),
+                    generation: optional_generation(fields, 7)?,
                 }),
                 source_line: line_number,
                 protocol: ProtocolVersion::V1,
@@ -168,6 +199,34 @@ fn require_len(fields: &[&str], expected: usize, label: &str) -> Result<()> {
         return Err(ProfError::new(ErrorKind::Parse, format!("{label} expects {expected} fields, got {}", fields.len())));
     }
     Ok(())
+}
+
+fn require_len_range(fields: &[&str], minimum: usize, maximum: usize, label: &str) -> Result<()> {
+    if fields.len() < minimum || fields.len() > maximum {
+        return Err(ProfError::new(
+            ErrorKind::Parse,
+            format!("{label} expects {minimum}..={maximum} fields, got {}", fields.len()),
+        ));
+    }
+    Ok(())
+}
+
+/// Reads an optional trailing holder label. A blank or dash field leaves the owner
+/// unknown, which is the same state as omitting the field entirely.
+fn optional_holder(fields: &[&str], index: usize) -> Holder {
+    fields.get(index).copied().map(Holder::parse).unwrap_or_default()
+}
+
+/// Reads an optional trailing generation number. Absence is meaningful: with no
+/// generation the handoff binds to whatever generation is live at its timestamp.
+fn optional_generation(fields: &[&str], index: usize) -> Result<Option<u64>> {
+    match fields.get(index).copied() {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() || raw.trim() == "-" => Ok(None),
+        Some(raw) => raw.trim().parse::<u64>()
+            .map(Some)
+            .map_err(|_| ProfError::new(ErrorKind::Parse, "invalid generation")),
+    }
 }
 
 fn number<T: std::str::FromStr>(fields: &[&str], index: usize, label: &str) -> Result<T> {
@@ -204,6 +263,61 @@ mod tests {
     fn rejects_zero_size() {
         let error = parse_str("v2|ALLOC|1|1|1|1|0|1|1|x").unwrap_err();
         assert_eq!(error.line, Some(1));
+    }
+
+    #[test]
+    fn parses_handoff_with_and_without_generation() {
+        let trace = parse_str(
+            "v2|HANDOFF|1|2|10|0x10|owner-a\n\
+             v2|HANDOFF|1|2|11|0x10|owner-b|3\n\
+             v1|H|1|2|12|0x10|owner-c\n",
+        ).unwrap();
+        match &trace.events[0].kind {
+            EventKind::Handoff(handoff) => {
+                assert_eq!(handoff.holder.as_str(), "owner-a");
+                assert_eq!(handoff.generation, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &trace.events[1].kind {
+            EventKind::Handoff(handoff) => assert_eq!(handoff.generation, Some(3)),
+            other => panic!("unexpected {other:?}"),
+        }
+        match &trace.events[2].kind {
+            EventKind::Handoff(handoff) => {
+                assert_eq!(handoff.holder.as_str(), "owner-c");
+                assert_eq!(trace.events[2].protocol, ProtocolVersion::V1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn allocation_owner_defaults_to_unknown() {
+        let trace = parse_str("v2|ALLOC|1|1|1|0x10|8|1|1|a\nv2|ALLOC|1|1|2|0x20|8|1|1|b|owner-x\n").unwrap();
+        match &trace.events[0].kind {
+            EventKind::Allocate(alloc) => assert!(alloc.holder.is_unknown()),
+            other => panic!("unexpected {other:?}"),
+        }
+        match &trace.events[1].kind {
+            EventKind::Allocate(alloc) => assert_eq!(alloc.holder.as_str(), "owner-x"),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handoff_rejects_wrong_field_count() {
+        let error = parse_str("v2|HANDOFF|1|1|1|0x10").unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Parse);
+    }
+
+    #[test]
+    fn canonical_handoff_round_trips() {
+        let trace = parse_str("v2|HANDOFF|1|2|10|0x10|owner-a\nv2|HANDOFF|1|2|11|0x20|owner-b|4\n").unwrap();
+        let canonical = trace.events.iter().map(super::super::canonical_line).collect::<Vec<_>>().join("\n");
+        assert_eq!(canonical, "v2|HANDOFF|1|2|10|0x10|owner-a\nv2|HANDOFF|1|2|11|0x20|owner-b|4");
+        let reparsed = parse_str(&canonical).unwrap();
+        assert_eq!(reparsed.events[1].kind, trace.events[1].kind);
     }
 }
 

@@ -3,13 +3,14 @@ pub struct WorkloadConfig {
     pub processes: u32,
     pub objects_per_process: u32,
     pub reuse_every: u32,
+    pub handoff_every: u32,
     pub sampling_denominator: u64,
     pub seed: u64,
 }
 
 impl Default for WorkloadConfig {
     fn default() -> Self {
-        Self { processes: 4, objects_per_process: 1_000, reuse_every: 7, sampling_denominator: 16, seed: 1 }
+        Self { processes: 4, objects_per_process: 1_000, reuse_every: 7, handoff_every: 0, sampling_denominator: 16, seed: 1 }
     }
 }
 
@@ -24,9 +25,14 @@ pub fn generate_workload(config: WorkloadConfig) -> String {
             let address = 0x1000u64 + slot as u64 * 0x20;
             let size = 8 + (rng.next() % 4089);
             let tid = pid * 10 + (index % 4);
-            output.push_str(&format!("v2|ALLOC|{pid}|{tid}|{timestamp}|0x{address:x}|{size}|1|{}|svc{};path{}\n",
-                config.sampling_denominator.max(1), index % 13, index % 29));
+            output.push_str(&format!("v2|ALLOC|{pid}|{tid}|{timestamp}|0x{address:x}|{size}|1|{}|svc{};path{}|owner-{}\n",
+                config.sampling_denominator.max(1), index % 13, index % 29, index % 5));
             timestamp += 2;
+            if config.handoff_every > 0 && index % config.handoff_every == 0 {
+                output.push_str(&format!("v2|HANDOFF|{pid}|{}|{}|0x{address:x}|owner-{}\n",
+                    pid * 10 + ((index + 2) % 4), timestamp, (index + 1) % 5));
+                timestamp += 1;
+            }
             if config.reuse_every == 0 || index % 3 != 0 {
                 output.push_str(&format!("v2|FREE|{pid}|{}|{}|0x{address:x}\n", pid * 10 + ((index + 1) % 4), timestamp));
                 timestamp += 1;

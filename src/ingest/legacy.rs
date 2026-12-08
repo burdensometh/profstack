@@ -8,13 +8,21 @@ pub fn serialize_v1(event: &TraceEvent) -> Result<String> {
             if alloc.probability.numerator() != 1 {
                 return Err(ProfError::new(ErrorKind::InvalidEvent, "v1 can only express 1/N sampling"));
             }
-            Ok(format!(
+            let base = format!(
                 "v1|A|{}|{}|{}|0x{:x}|{}|{}|{}",
                 alloc.pid, alloc.tid, ts, alloc.address, alloc.size,
                 alloc.probability.denominator(), alloc.stack.folded()
-            ))
+            );
+            Ok(if alloc.holder.is_unknown() { base } else { format!("{base}|{}", alloc.holder) })
         }
         EventKind::Free(free) => Ok(format!("v1|F|{}|{}|{}|0x{:x}", free.pid, free.tid, ts, free.address)),
+        EventKind::Handoff(handoff) => {
+            let base = format!("v1|H|{}|{}|{}|0x{:x}|{}", handoff.pid, handoff.tid, ts, handoff.address, handoff.holder);
+            Ok(match handoff.generation {
+                Some(generation) => format!("{base}|{generation}"),
+                None => base,
+            })
+        }
         EventKind::Snapshot { .. } | EventKind::Gap { .. } => {
             Err(ProfError::new(ErrorKind::InvalidEvent, "v1 does not support snapshots or gaps"))
         }
@@ -34,3 +42,30 @@ pub fn legacy_sample() -> String {
     ].join("\n") + "\n"
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ingest::parse_str;
+
+    #[test]
+    fn v1_round_trips_handoff_and_holder() {
+        let parsed = parse_str(
+            "v1|A|1|2|10|0x10|8|4|a;b|owner-a\n\
+             v1|H|1|3|20|0x10|owner-b|1\n",
+        ).unwrap();
+        let serialized: Vec<String> = parsed.events.iter().map(|event| serialize_v1(event).unwrap()).collect();
+        assert_eq!(serialized, vec![
+            "v1|A|1|2|10|0x10|8|4|a;b|owner-a",
+            "v1|H|1|3|20|0x10|owner-b|1",
+        ]);
+        let reparsed = parse_str(&serialized.join("\n")).unwrap();
+        assert_eq!(reparsed.events[1].kind, parsed.events[1].kind);
+    }
+
+    #[test]
+    fn unknown_holder_is_omitted_in_v1() {
+        let parsed = parse_str("v1|A|1|2|10|0x10|8|4|a;b").unwrap();
+        assert_eq!(serialize_v1(&parsed.events[0]).unwrap(), "v1|A|1|2|10|0x10|8|4|a;b");
+    }
+}

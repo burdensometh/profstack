@@ -1,9 +1,9 @@
 use super::reference_at;
 use crate::aggregate::aggregate_live;
-use crate::lifecycle::{replay, ReplayConfig};
-use crate::model::{Fraction, ObjectId, TraceEvent};
+use crate::lifecycle::{replay, LifecycleIndex, ReplayConfig};
+use crate::model::{Fraction, Holder, ObjectId, TraceEvent};
 use crate::Result;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditMismatch {
@@ -60,6 +60,16 @@ pub fn audit_trace(events: &[TraceEvent], every_event: bool) -> Result<AuditRepo
                 reference: format_ids(&reference_ids),
             });
         }
+        // Ownership is checked as a second cut across the same live objects.
+        let production_holders = holder_bytes_production(&replayed.index, cutoff);
+        if production_holders != reference.sampled_by_holder {
+            mismatches.push(AuditMismatch {
+                cutoff,
+                field: "holder_bytes".to_owned(),
+                production: format_holders(&production_holders),
+                reference: format_holders(&reference.sampled_by_holder),
+            });
+        }
     }
     Ok(AuditReport {
         checked_cutoffs: cutoffs.len(), checked_objects, mismatches,
@@ -75,6 +85,18 @@ fn compare_field<T: ToString + PartialEq>(cutoff: u64, field: &str, production: 
 
 fn format_ids(values: &BTreeSet<ObjectId>) -> String {
     values.iter().map(ToString::to_string).collect::<Vec<_>>().join(",")
+}
+
+fn holder_bytes_production(index: &LifecycleIndex, cutoff: u64) -> BTreeMap<Holder, u128> {
+    let mut totals = BTreeMap::<Holder, u128>::new();
+    for lifetime in index.iter().filter(|value| value.is_live_at(cutoff)) {
+        *totals.entry(lifetime.holder_at(cutoff)).or_default() += lifetime.size as u128;
+    }
+    totals
+}
+
+fn format_holders(values: &BTreeMap<Holder, u128>) -> String {
+    values.iter().map(|(holder, bytes)| format!("{}:{}", holder.as_str(), bytes)).collect::<Vec<_>>().join(",")
 }
 
 #[cfg(test)]

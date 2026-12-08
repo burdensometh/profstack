@@ -1,0 +1,13 @@
+# ownership handoffs, generation-qualified transfer, stale late handoff
+v2|ALLOC|200|2001|100|0x3000|64|1|4|api;decode|owner-a
+v2|ALLOC|200|2002|105|0x4000|24|1|1|api;cache
+v2|SNAPSHOT|200|2001|110|before-handoff
+v2|HANDOFF|200|2003|120|0x3000|owner-b
+v2|ALLOC|201|2011|125|0x3000|40|1|2|sidecar;batch|owner-x
+v2|HANDOFF|201|2012|130|0x3000|owner-y
+# late handoff naming the already-closed generation 1 must be rejected
+v2|FREE|200|2001|140|0x3000
+v2|ALLOC|200|2005|150|0x3000|32|1|1|worker;reuse|owner-c
+v2|HANDOFF|200|2006|160|0x3000|intruder|1
+v2|FREE|200|2002|170|0x4000
+v2|SNAPSHOT|200|2001|180|after-handoff

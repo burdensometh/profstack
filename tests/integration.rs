@@ -64,3 +64,80 @@ fn canonical_v2_round_trip_preserves_result() {
     let round_trip = reference_at(&ordered.events, u64::MAX).unwrap();
     assert_eq!(original, round_trip);
 }
+
+const OWNERSHIP_TRACE: &str = include_str!("../samples/v3-ownership.trace");
+
+fn ownership_state() -> profstack::lifecycle::ReplayResult {
+    let parsed = parse_str(OWNERSHIP_TRACE).unwrap();
+    let ordered = order_events(parsed.events, ReorderConfig::default());
+    replay(&ordered.events, ReplayConfig::default())
+}
+
+#[test]
+fn ownership_chain_is_reported_and_time_scoped() {
+    let replayed = ownership_state();
+    let at_late = profstack::report::explain_address_at(&replayed.index, 200, 0x3000, Some(130));
+    let at_early = profstack::report::explain_address_at(&replayed.index, 200, 0x3000, Some(110));
+    let generation_one = |explanation: &profstack::report::AddressExplanation| explanation.generations[0].clone();
+    let late = generation_one(&at_late);
+    let early = generation_one(&at_early);
+    assert_eq!(late.allocation_holder.as_str(), "owner-a");
+    assert_eq!(late.holder_at_cutoff.as_str(), "owner-b");
+    assert_eq!(late.current_holder.as_str(), "owner-b");
+    // A query before the handoff must still report the original holder.
+    assert_eq!(early.holder_at_cutoff.as_str(), "owner-a");
+    assert_eq!(
+        late.chain,
+        vec![(100, profstack::model::Holder::parse("owner-a")), (120, profstack::model::Holder::parse("owner-b"))],
+    );
+}
+
+#[test]
+fn late_handoff_of_closed_generation_is_rejected() {
+    let replayed = ownership_state();
+    let history = replayed.index.history(200, 0x3000).unwrap();
+    let newest = history.generations.last().unwrap();
+    assert_eq!(newest.id.generation, 2);
+    assert_eq!(newest.current_holder().as_str(), "owner-c");
+    assert!(newest.handoffs.is_empty());
+    assert!(replayed.anomalies.iter().any(|a| a.kind == AnomalyKind::StaleHandoff && a.order.timestamp == 160));
+}
+
+#[test]
+fn absent_owner_stays_unknown() {
+    let replayed = ownership_state();
+    let cache = replayed.index.history(200, 0x4000).unwrap().latest().unwrap();
+    assert!(cache.current_holder().is_unknown());
+}
+
+#[test]
+fn handoff_growth_and_release_are_listed_separately_and_conserve() {
+    let replayed = ownership_state();
+    let before = capture_snapshot(&replayed.index, 110).unwrap();
+    let after = capture_snapshot(&replayed.index, 130).unwrap();
+    let diff = diff_snapshots(&before, &after).unwrap();
+    assert_eq!(diff.handed_off, 1);
+    assert_eq!(diff.allocated, 1);
+    assert_eq!(diff.freed, 0);
+    assert_eq!(diff.retained, 2);
+    assert_eq!(diff.grown_sampled_bytes(), 40);
+    assert_eq!(diff.released_sampled_bytes(), 0);
+    assert_eq!(diff.transferred_sampled_bytes(), 64);
+    // Cross-process summary and holder explanation reconcile with object detail.
+    assert_eq!(diff.process_sampled_sum(), diff.sampled_delta);
+    assert_eq!(diff.holder_sampled_total(), diff.sampled_delta);
+    assert_eq!(diff.process_sampled_total(), diff.sampled_delta);
+}
+
+#[test]
+fn handoff_does_not_change_retention_or_reference_sums() {
+    let replayed = ownership_state();
+    // Ownership is orthogonal to sampled bytes, so production & reference agree.
+    let reference = reference_at(&{
+        let parsed = parse_str(OWNERSHIP_TRACE).unwrap();
+        order_events(parsed.events, ReorderConfig::default()).events
+    }, 180).unwrap();
+    let production = aggregate_live(&replayed.index, 180).unwrap();
+    assert_eq!(production.summary.sampled_bytes, reference.sampled_bytes);
+    assert_eq!(production.summary.estimated_bytes, reference.estimated_bytes);
+}

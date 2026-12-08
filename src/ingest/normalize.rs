@@ -1,4 +1,4 @@
-use crate::model::{EventKind, ProtocolVersion, TraceEvent};
+use crate::model::{EventKind, Holder, ProtocolVersion, TraceEvent};
 use crate::{ErrorKind, ProfError, Result};
 use std::collections::BTreeMap;
 
@@ -15,15 +15,36 @@ pub fn parse_address(raw: &str) -> Result<u64> {
 pub fn canonical_line(event: &TraceEvent) -> String {
     let ts = event.order.timestamp;
     match &event.kind {
-        EventKind::Allocate(alloc) => format!(
-            "v2|ALLOC|{}|{}|{}|0x{:x}|{}|{}|{}|{}",
-            alloc.pid, alloc.tid, ts, alloc.address, alloc.size,
-            alloc.probability.numerator(), alloc.probability.denominator(), alloc.stack.folded()
-        ),
+        EventKind::Allocate(alloc) => {
+            let base = format!(
+                "v2|ALLOC|{}|{}|{}|0x{:x}|{}|{}|{}|{}",
+                alloc.pid, alloc.tid, ts, alloc.address, alloc.size,
+                alloc.probability.numerator(), alloc.probability.denominator(), alloc.stack.folded()
+            );
+            if alloc.holder.is_unknown() {
+                base
+            } else {
+                format!("{base}|{}", escape_holder(&alloc.holder))
+            }
+        }
         EventKind::Free(free) => format!("v2|FREE|{}|{}|{}|0x{:x}", free.pid, free.tid, ts, free.address),
+        EventKind::Handoff(handoff) => {
+            let base = format!(
+                "v2|HANDOFF|{}|{}|{}|0x{:x}|{}",
+                handoff.pid, handoff.tid, ts, handoff.address, escape_holder(&handoff.holder)
+            );
+            match handoff.generation {
+                Some(generation) => format!("{base}|{generation}"),
+                None => base,
+            }
+        }
         EventKind::Snapshot { pid, tid, label } => format!("v2|SNAPSHOT|{pid}|{tid}|{ts}|{label}"),
         EventKind::Gap { pid, tid, lost, reason } => format!("v2|GAP|{pid}|{tid}|{ts}|{lost}|{reason}"),
     }
+}
+
+fn escape_holder(holder: &Holder) -> String {
+    holder.as_str().replace(' ', "\\s").replace('|', "\\p")
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -32,6 +53,7 @@ pub struct ValidationSummary {
     pub process_count: usize,
     pub allocation_count: usize,
     pub free_count: usize,
+    pub handoff_count: usize,
     pub snapshot_count: usize,
     pub gap_count: usize,
     pub v1_count: usize,
@@ -59,6 +81,7 @@ pub fn validate_trace(events: &[TraceEvent]) -> ValidationSummary {
         match event.kind {
             EventKind::Allocate(_) => summary.allocation_count += 1,
             EventKind::Free(_) => summary.free_count += 1,
+            EventKind::Handoff(_) => summary.handoff_count += 1,
             EventKind::Snapshot { .. } => summary.snapshot_count += 1,
             EventKind::Gap { .. } => summary.gap_count += 1,
         }

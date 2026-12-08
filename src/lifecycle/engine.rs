@@ -1,6 +1,7 @@
 use super::LifecycleIndex;
 use crate::model::{
-    Anomaly, AnomalyKind, ClosureReason, EventKind, ObjectId, ObjectLifetime, TraceEvent,
+    Anomaly, AnomalyKind, ClosureReason, EventKind, ObjectId, ObjectLifetime, OwnershipTransfer,
+    TraceEvent,
 };
 use std::collections::BTreeMap;
 
@@ -18,6 +19,10 @@ impl Default for ReplayConfig {
 pub struct ReplayStats {
     pub allocations: usize,
     pub frees: usize,
+    pub handoffs: usize,
+    pub applied_handoffs: usize,
+    pub stale_handoffs: usize,
+    pub unknown_handoffs: usize,
     pub snapshots: usize,
     pub gaps: usize,
     pub future_events: usize,
@@ -71,6 +76,8 @@ pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
                     release: None,
                     release_tid: None,
                     closure: ClosureReason::Live,
+                    allocation_holder: allocation.holder.clone(),
+                    handoffs: Vec::new(),
                 });
                 if allocation.stack.is_unknown() {
                     result.anomalies.push(Anomaly {
@@ -109,6 +116,58 @@ pub fn replay(events: &[TraceEvent], config: ReplayConfig) -> ReplayResult {
                         address: Some(free.address),
                         detail: "free has no live allocation in the same process address space".to_owned(),
                     }),
+                }
+            }
+            EventKind::Handoff(handoff) => {
+                result.stats.handoffs += 1;
+                let history = result.index.history_mut(handoff.pid, handoff.address);
+                // Resolve the generation that is live right now, if any.
+                let live_generation = history.generations.iter().rev()
+                    .find(|life| life.release.is_none()).map(|life| life.id);
+                // A generation-qualified handoff must name the live generation.
+                // When a newer object is live and the handoff names a different
+                // (already closed) generation, the transfer is stale and must never
+                // rewire the newer object at the address.
+                let stale = match (handoff.generation, live_generation) {
+                    (Some(named), Some(live)) => named != live.generation,
+                    _ => false,
+                };
+                if let Some(live) = live_generation {
+                    if stale {
+                        result.stats.stale_handoffs += 1;
+                        result.anomalies.push(Anomaly {
+                            kind: AnomalyKind::StaleHandoff,
+                            order: event.order,
+                            pid: handoff.pid,
+                            tid: handoff.tid,
+                            address: Some(handoff.address),
+                            detail: format!(
+                                "handoff names generation {} but address is held by {}",
+                                handoff.generation.unwrap_or_default(), live
+                            ),
+                        });
+                    } else {
+                        let lifetime = history.generations.iter_mut()
+                            .find(|life| life.id == live).expect("live generation present");
+                        let from = lifetime.current_holder();
+                        lifetime.handoffs.push(OwnershipTransfer {
+                            order: event.order,
+                            from,
+                            to: handoff.holder.clone(),
+                            holder_tid: handoff.tid,
+                        });
+                        result.stats.applied_handoffs += 1;
+                    }
+                } else {
+                    result.stats.unknown_handoffs += 1;
+                    result.anomalies.push(Anomaly {
+                        kind: AnomalyKind::UnknownHandoff,
+                        order: event.order,
+                        pid: handoff.pid,
+                        tid: handoff.tid,
+                        address: Some(handoff.address),
+                        detail: "handoff has no live object in the same process address space".to_owned(),
+                    });
                 }
             }
             EventKind::Snapshot { pid, label, .. } => {
@@ -163,5 +222,91 @@ mod tests {
         let value = run("v2|ALLOC|1|10|1|0x10|8|1|1|a\nv2|FREE|1|11|2|0x10");
         assert_eq!(value.anomalies[0].kind, AnomalyKind::CrossThreadFree);
         assert_eq!(value.index.live_at(3).len(), 0);
+    }
+
+    #[test]
+    fn handoff_moves_ownership_of_the_current_generation() {
+        let value = run(
+            "v2|ALLOC|1|1|1|0x10|8|1|1|a|owner-a\n\
+             v2|HANDOFF|1|2|3|0x10|owner-b\n",
+        );
+        let lifetime = value.index.history(1, 0x10).unwrap().latest().unwrap();
+        assert_eq!(lifetime.allocation_holder.as_str(), "owner-a");
+        assert_eq!(lifetime.holder_at(2).as_str(), "owner-a");
+        assert_eq!(lifetime.current_holder().as_str(), "owner-b");
+        assert_eq!(value.stats.applied_handoffs, 1);
+        assert!(value.anomalies.is_empty());
+    }
+
+    #[test]
+    fn handoff_without_owner_leaves_ownership_unknown() {
+        let value = run("v2|ALLOC|1|1|1|0x10|8|1|1|a\nv2|FREE|1|2|5|0x10");
+        let lifetime = value.index.history(1, 0x10).unwrap().latest().unwrap();
+        assert!(lifetime.current_holder().is_unknown());
+    }
+
+    #[test]
+    fn late_handoff_of_old_generation_does_not_rewire_new_object() {
+        let value = run(
+            "v2|ALLOC|1|1|1|0x10|8|1|1|old|owner-old\n\
+             v2|FREE|1|2|2|0x10\n\
+             v2|ALLOC|1|2|5|0x10|9|1|1|new|owner-new\n\
+             v2|HANDOFF|1|3|6|0x10|intruder|1\n",
+        );
+        let history = value.index.history(1, 0x10).unwrap();
+        assert_eq!(history.generations.len(), 2);
+        assert_eq!(history.generations[1].current_holder().as_str(), "owner-new");
+        assert!(history.generations[1].handoffs.is_empty());
+        assert!(value.anomalies.iter().any(|anomaly| anomaly.kind == AnomalyKind::StaleHandoff));
+        assert_eq!(value.stats.stale_handoffs, 1);
+    }
+
+    #[test]
+    fn unqualified_handoff_binds_to_live_generation_at_its_time() {
+        let value = run(
+            "v2|ALLOC|1|1|1|0x10|8|1|1|old|owner-old\n\
+             v2|FREE|1|2|2|0x10\n\
+             v2|ALLOC|1|2|5|0x10|9|1|1|new|owner-new\n\
+             v2|HANDOFF|1|3|6|0x10|owner-next\n",
+        );
+        let history = value.index.history(1, 0x10).unwrap();
+        assert_eq!(history.generations[1].current_holder().as_str(), "owner-next");
+        assert_eq!(history.generations[0].current_holder().as_str(), "owner-old");
+        assert_eq!(value.stats.applied_handoffs, 1);
+    }
+
+    #[test]
+    fn handoff_with_no_live_object_is_unknown() {
+        let value = run("v2|HANDOFF|1|1|1|0x10|owner-a");
+        assert!(value.anomalies.iter().any(|anomaly| anomaly.kind == AnomalyKind::UnknownHandoff));
+        assert_eq!(value.stats.unknown_handoffs, 1);
+    }
+
+    #[test]
+    fn generation_qualified_handoff_to_live_generation_applies() {
+        let value = run(
+            "v2|ALLOC|1|1|1|0x10|8|1|1|old|owner-old\n\
+             v2|FREE|1|2|2|0x10\n\
+             v2|ALLOC|1|2|5|0x10|9|1|1|new|owner-new\n\
+             v2|HANDOFF|1|3|6|0x10|owner-next|2\n",
+        );
+        let newest = value.index.history(1, 0x10).unwrap().latest().unwrap();
+        assert_eq!(newest.current_holder().as_str(), "owner-next");
+        assert_eq!(value.stats.applied_handoffs, 1);
+        assert_eq!(value.stats.stale_handoffs, 0);
+    }
+
+    #[test]
+    fn handoff_after_free_with_named_generation_is_unknown_not_applied() {
+        let value = run(
+            "v2|ALLOC|1|1|1|0x10|8|1|1|old|owner-old\n\
+             v2|FREE|1|2|2|0x10\n\
+             v2|HANDOFF|1|3|3|0x10|intruder|1\n",
+        );
+        let old = &value.index.history(1, 0x10).unwrap().generations[0];
+        assert_eq!(old.current_holder().as_str(), "owner-old");
+        assert!(old.handoffs.is_empty());
+        assert_eq!(value.stats.unknown_handoffs, 1);
+        assert_eq!(value.stats.applied_handoffs, 0);
     }
 }

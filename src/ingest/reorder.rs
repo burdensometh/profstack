@@ -28,6 +28,7 @@ pub fn order_events(mut events: Vec<TraceEvent>, config: ReorderConfig) -> Order
                 address: match &event.kind {
                     crate::model::EventKind::Allocate(value) => Some(value.address),
                     crate::model::EventKind::Free(value) => Some(value.address),
+                    crate::model::EventKind::Handoff(value) => Some(value.address),
                     _ => None,
                 },
                 detail: format!("event timestamp {} is behind watermark {} with window {}", event.timestamp(), high_watermark, config.window_ns),

@@ -3,7 +3,7 @@ use profstack::diff::{capture_snapshot, diff_snapshots, diff_stacks};
 use profstack::ingest::{canonical_line, legacy_sample, order_events, parse_address, parse_reader, validate_trace, ReorderConfig};
 use profstack::lifecycle::{build_timeline, replay, ReplayConfig};
 use profstack::reference::{audit_trace, generate_workload, reference_at, WorkloadConfig};
-use profstack::report::{explain_address, render_diff, render_explanation, render_retention, render_validation};
+use profstack::report::{explain_address_at, render_diff, render_explanation, render_ownership, render_retention, render_validation};
 use profstack::{ErrorKind, ProfError, Result};
 use std::env;
 use std::fs::File;
@@ -23,6 +23,7 @@ fn run(args: Vec<String>) -> Result<()> {
     match command {
         "replay" => command_replay(&args[1..]),
         "diff" => command_diff(&args[1..]),
+        "ownership" => command_ownership(&args[1..]),
         "explain" => command_explain(&args[1..]),
         "validate" => command_validate(&args[1..]),
         "canonicalize" => command_canonicalize(&args[1..]),
@@ -69,13 +70,26 @@ fn command_diff(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn command_ownership(args: &[String]) -> Result<()> {
+    let path = required(args, 0, "trace path")?;
+    let from = parse_u64(required(args, 1, "from timestamp")?, "from timestamp")?;
+    let to = parse_u64(required(args, 2, "to timestamp")?, "to timestamp")?;
+    let (ordered, _) = load(path, option_u64(args, "--window")?.unwrap_or(0))?;
+    let state = replay(&ordered, ReplayConfig::default());
+    let before = capture_snapshot(&state.index, from)?;
+    let after = capture_snapshot(&state.index, to)?;
+    print!("{}", render_ownership(&diff_snapshots(&before, &after)?));
+    Ok(())
+}
+
 fn command_explain(args: &[String]) -> Result<()> {
     let path = required(args, 0, "trace path")?;
     let pid = parse_u32(required(args, 1, "pid")?, "pid")?;
     let address = parse_address(required(args, 2, "address")?)?;
+    let cutoff = option_u64(args, "--at")?;
     let (ordered, _) = load(path, 0)?;
     let state = replay(&ordered, ReplayConfig::default());
-    print!("{}", render_explanation(&explain_address(&state.index, pid, address)));
+    print!("{}", render_explanation(&explain_address_at(&state.index, pid, address, cutoff)));
     Ok(())
 }
 
@@ -99,10 +113,15 @@ fn command_reference(args: &[String]) -> Result<()> {
     let cutoff = option_u64(args, "--at")?.unwrap_or(u64::MAX);
     let (ordered, _) = load(path, option_u64(args, "--window")?.unwrap_or(0))?;
     let value = reference_at(&ordered, cutoff)?;
-    println!("REFERENCE cutoff={} live_objects={} sampled_bytes={} estimated_bytes={} unknown_frees={} overwritten={}",
-        cutoff, value.objects.len(), value.sampled_bytes, value.estimated_bytes, value.unknown_frees, value.overwritten);
+    println!("REFERENCE cutoff={} live_objects={} sampled_bytes={} estimated_bytes={} unknown_frees={} overwritten={} applied_handoffs={} stale_handoffs={} unknown_handoffs={}",
+        cutoff, value.objects.len(), value.sampled_bytes, value.estimated_bytes, value.unknown_frees, value.overwritten,
+        value.applied_handoffs, value.stale_handoffs, value.unknown_handoffs);
     for object in value.objects.values() {
-        println!("OBJECT id={} size={} estimated_bytes={} stack={}", object.id, object.size, object.estimated, object.stack.folded().replace(' ', "\\s"));
+        println!("OBJECT id={} size={} estimated_bytes={} holder={} stack={}", object.id, object.size, object.estimated,
+            object.holder, object.stack.folded().replace(' ', "\\s"));
+    }
+    for (holder, bytes) in &value.sampled_by_holder {
+        println!("HOLDER holder={} sampled_bytes={}", holder, bytes);
     }
     Ok(())
 }
@@ -167,6 +186,7 @@ fn command_generate(args: &[String]) -> Result<()> {
         processes: option_u32(args, "--processes")?.unwrap_or(4),
         objects_per_process: option_u32(args, "--objects")?.unwrap_or(1000),
         reuse_every: option_u32(args, "--reuse")?.unwrap_or(7),
+        handoff_every: option_u32(args, "--handoff-every")?.unwrap_or(0),
         sampling_denominator: option_u64(args, "--sampling-denominator")?.unwrap_or(16),
         seed: option_u64(args, "--seed")?.unwrap_or(1),
     };
@@ -234,5 +254,5 @@ fn parse_u64(value: &str, label: &str) -> Result<u64> { value.parse().map_err(|_
 fn parse_u32(value: &str, label: &str) -> Result<u32> { value.parse().map_err(|_| ProfError::new(ErrorKind::Query, format!("invalid {label}"))) }
 
 fn print_help() {
-    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]");
+    println!("ProfStack allocation lifecycle reconstruction\n\nCommands:\n  replay TRACE [--at NS] [--window NS] [--top N]\n  diff TRACE FROM_NS TO_NS [--window NS]\n  ownership TRACE FROM_NS TO_NS [--window NS]\n  stack-diff TRACE FROM_NS TO_NS [--window NS]\n  timeline TRACE [--window NS]\n  explain TRACE PID ADDRESS [--at NS]\n  validate TRACE\n  canonicalize TRACE [--window NS]\n  reference TRACE [--at NS]\n  audit TRACE [--every-event]\n  legacy-sample OUTPUT\n  generate OUTPUT [--processes N] [--objects N] [--reuse N] [--handoff-every N] [--seed N]\n  benchmark TRACE [--iterations N] [--window NS]");
 }

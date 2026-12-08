@@ -200,6 +200,42 @@ impl fmt::Display for SignedFraction {
     }
 }
 
+/// The logical owner of an object. Ownership starts unknown and only changes when
+/// the trace explicitly records a handoff; a missing owner is never inferred from
+/// the allocating or freeing thread.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Holder {
+    label: String,
+}
+
+impl Holder {
+    pub const UNKNOWN_LABEL: &'static str = "unknown";
+
+    pub fn unknown() -> Self { Self { label: Self::UNKNOWN_LABEL.to_owned() } }
+
+    pub fn new(label: impl Into<String>) -> Self {
+        let label = label.into();
+        if label.is_empty() || label == "-" || label.eq_ignore_ascii_case(Self::UNKNOWN_LABEL) {
+            Self::unknown()
+        } else {
+            Self { label }
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self { Self::new(raw.trim()) }
+
+    pub fn is_unknown(&self) -> bool { self.label.eq_ignore_ascii_case(Self::UNKNOWN_LABEL) }
+    pub fn as_str(&self) -> &str { &self.label }
+}
+
+impl fmt::Display for Holder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(&self.label) }
+}
+
+impl Default for Holder {
+    fn default() -> Self { Self::unknown() }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AllocationEvent {
     pub pid: ProcessId,
@@ -208,6 +244,9 @@ pub struct AllocationEvent {
     pub size: u64,
     pub probability: SamplingProbability,
     pub stack: StackTrace,
+    /// Owner declared by the allocating event, if any. The allocating thread is not
+    /// assumed to be the owner, so this stays unknown unless the trace states it.
+    pub holder: Holder,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -217,10 +256,26 @@ pub struct FreeEvent {
     pub address: Address,
 }
 
+/// An explicit transfer of a live object from its current holder to another holder.
+///
+/// `generation` is optional. When present it names the generation the recorder
+/// believes it is transferring. A handoff that names an older, no-longer-live
+/// generation is rejected and never applied to the newer object at the address.
+/// When absent the handoff targets the generation that is live at its timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandoffEvent {
+    pub pid: ProcessId,
+    pub tid: ThreadId,
+    pub address: Address,
+    pub holder: Holder,
+    pub generation: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EventKind {
     Allocate(AllocationEvent),
     Free(FreeEvent),
+    Handoff(HandoffEvent),
     Snapshot { pid: ProcessId, tid: ThreadId, label: String },
     Gap { pid: ProcessId, tid: ThreadId, lost: u64, reason: String },
 }
@@ -230,6 +285,7 @@ impl EventKind {
         match self {
             Self::Allocate(event) => event.pid,
             Self::Free(event) => event.pid,
+            Self::Handoff(event) => event.pid,
             Self::Snapshot { pid, .. } | Self::Gap { pid, .. } => *pid,
         }
     }
@@ -237,15 +293,25 @@ impl EventKind {
         match self {
             Self::Allocate(event) => event.tid,
             Self::Free(event) => event.tid,
+            Self::Handoff(event) => event.tid,
             Self::Snapshot { tid, .. } | Self::Gap { tid, .. } => *tid,
+        }
+    }
+    pub fn address(&self) -> Option<Address> {
+        match self {
+            Self::Allocate(event) => Some(event.address),
+            Self::Free(event) => Some(event.address),
+            Self::Handoff(event) => Some(event.address),
+            Self::Snapshot { .. } | Self::Gap { .. } => None,
         }
     }
     pub fn precedence(&self) -> u8 {
         match self {
             Self::Free(_) => 0,
-            Self::Allocate(_) => 1,
-            Self::Gap { .. } => 2,
-            Self::Snapshot { .. } => 3,
+            Self::Handoff(_) => 1,
+            Self::Allocate(_) => 2,
+            Self::Gap { .. } => 3,
+            Self::Snapshot { .. } => 4,
         }
     }
 }
@@ -290,12 +356,61 @@ pub struct ObjectLifetime {
     pub release: Option<EventOrder>,
     pub release_tid: Option<ThreadId>,
     pub closure: ClosureReason,
+    /// Owner declared by the allocating event, if any. This is the first link of
+    /// the ownership chain; the object's initial holder is the allocation holder.
+    pub allocation_holder: Holder,
+    /// Chronological ownership transfers applied to this generation. Each entry is
+    /// a handoff that resolved to this generation while it was the live one.
+    pub handoffs: Vec<OwnershipTransfer>,
+}
+
+/// One applied ownership transfer of a single generation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnershipTransfer {
+    pub order: EventOrder,
+    pub from: Holder,
+    pub to: Holder,
+    pub holder_tid: ThreadId,
 }
 
 impl ObjectLifetime {
     pub fn is_live_at(&self, cutoff: Timestamp) -> bool {
         if self.allocation.timestamp > cutoff { return false; }
         match self.release { Some(order) => order.timestamp > cutoff, None => true }
+    }
+
+    /// The holder of this generation immediately after the earliest event after
+    /// `cutoff`, or the current owner at `cutoff`. A query at a historical cutoff
+    /// therefore reports the holder as it was then, not the newest owner.
+    ///
+    /// Ownership is time-scoped: a transfer only takes effect at or before the
+    /// query cutoff. Handoffs recorded after `cutoff` cannot rewrite the answer.
+    pub fn holder_at(&self, cutoff: Timestamp) -> Holder {
+        let mut holder = self.allocation_holder.clone();
+        for transfer in &self.handoffs {
+            if transfer.order.timestamp <= cutoff {
+                holder = transfer.to.clone();
+            } else {
+                break;
+            }
+        }
+        holder
+    }
+
+    /// The present owner, i.e. the holder after every applied transfer.
+    pub fn current_holder(&self) -> Holder {
+        self.handoffs.last().map(|transfer| transfer.to.clone())
+            .unwrap_or_else(|| self.allocation_holder.clone())
+    }
+
+    /// Full ownership chain as `(holder_reached_at, holder)` pairs beginning with
+    /// the allocation holder at the allocation timestamp.
+    pub fn ownership_chain(&self) -> Vec<(Timestamp, Holder)> {
+        let mut chain = vec![(self.allocation.timestamp, self.allocation_holder.clone())];
+        for transfer in &self.handoffs {
+            chain.push((transfer.order.timestamp, transfer.to.clone()));
+        }
+        chain
     }
 
     pub fn weighted_bytes(&self) -> Result<Fraction> {
@@ -314,6 +429,8 @@ pub enum AnomalyKind {
     LateEvent,
     MissingStack,
     ObservationGap,
+    UnknownHandoff,
+    StaleHandoff,
 }
 
 impl fmt::Display for AnomalyKind {
@@ -325,6 +442,8 @@ impl fmt::Display for AnomalyKind {
             Self::LateEvent => "late_event",
             Self::MissingStack => "missing_stack",
             Self::ObservationGap => "observation_gap",
+            Self::UnknownHandoff => "unknown_handoff",
+            Self::StaleHandoff => "stale_handoff",
         })
     }
 }
@@ -406,9 +525,33 @@ mod tests {
             allocation: EventOrder::new(10, 0), allocation_tid: 1, size: 4,
             probability: SamplingProbability::always(), stack: StackTrace::unknown(),
             release: Some(EventOrder::new(20, 1)), release_tid: Some(2), closure: ClosureReason::Freed,
+            allocation_holder: Holder::unknown(), handoffs: Vec::new(),
         };
         assert!(lifetime.is_live_at(19));
         assert!(!lifetime.is_live_at(20));
+    }
+
+    #[test]
+    fn historical_holder_is_time_scoped() {
+        let lifetime = ObjectLifetime {
+            id: ObjectId { pid: 1, address: 8, generation: 1 },
+            allocation: EventOrder::new(10, 0), allocation_tid: 1, size: 4,
+            probability: SamplingProbability::always(), stack: StackTrace::unknown(),
+            release: None, release_tid: None, closure: ClosureReason::Live,
+            allocation_holder: Holder::unknown(),
+            handoffs: vec![
+                OwnershipTransfer { order: EventOrder::new(20, 2), from: Holder::unknown(), to: Holder::new("alpha"), holder_tid: 3 },
+                OwnershipTransfer { order: EventOrder::new(40, 3), from: Holder::new("alpha"), to: Holder::new("beta"), holder_tid: 3 },
+            ],
+        };
+        assert_eq!(lifetime.holder_at(10), Holder::unknown());
+        assert_eq!(lifetime.holder_at(19), Holder::unknown());
+        assert_eq!(lifetime.holder_at(20), Holder::new("alpha"));
+        assert_eq!(lifetime.holder_at(39), Holder::new("alpha"));
+        assert_eq!(lifetime.holder_at(40), Holder::new("beta"));
+        assert_eq!(lifetime.current_holder(), Holder::new("beta"));
+        assert_eq!(lifetime.ownership_chain(),
+            vec![(10, Holder::unknown()), (20, Holder::new("alpha")), (40, Holder::new("beta"))]);
     }
 
     #[test]
